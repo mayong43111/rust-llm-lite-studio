@@ -1,0 +1,7 @@
+/target/
+settings*.json
+settings*.json.tmp
+*.log
+*.gguf
+*.exe
+*.dll
