@@ -2,6 +2,7 @@
 mod agent;
 mod console;
 mod harness;
+mod install;
 mod markdown;
 mod sessions;
 mod settings;
@@ -32,6 +33,7 @@ fn main() {
 }
 
 enum Update {
+    Progress(String),
     Queries(Vec<String>),
     Sources(Vec<agent::Source>, Vec<String>),
     Delta(String),

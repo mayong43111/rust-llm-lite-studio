@@ -4,18 +4,20 @@ Windows ARM64 / AMD64 原生桌面助手：本地对话、逐次审批的 PowerS
 
 ## 首次安装
 
-1. 安装 Windows 版 [PowerShell 7](https://github.com/PowerShell/PowerShell/releases) 到 `%ProgramFiles%\PowerShell\7`。系统需有 `curl.exe` 和 DirectX 12。
-2. 从 [llama.cpp b13559](https://github.com/ggml-org/llama.cpp/releases/tag/b13559) 下载对应压缩包。将 `llama-server.exe` 和同包 DLL 一起解压到下表目录，确保 EXE 直接位于该目录内。
-3. 将 [Qwen3-8B-q4_0.gguf](https://huggingface.co/Mungert/Qwen3-8B-GGUF) 放到 `%USERPROFILE%\.lmstudio\models\Mungert\Qwen3-8B-GGUF\Qwen3-8B-q4_0.gguf`。无需安装 LM Studio。
-4. 按下文构建并打开 `qwen-lite.exe`。可自行创建桌面快捷方式。
+1. 从 [Releases](https://github.com/mayong43111/rust-llm-lite-studio/releases) 选择 Windows `arm64`（骁龙）或 `x64`（Intel / AMD）便携 ZIP，完整解压，保留同目录的 VC++ DLL，运行 `qwen-lite.exe`。也可按文末步骤自行构建。需 Windows 10/11、DirectX 12、微软雅黑及相应显卡驱动，建议预留 6 GB 磁盘空间。
+2. 没有默认模型时，选择「自动安装并启动」，或点「指定本地 GGUF」选取文件（也可填写绝对路径）后启动。自动下载的是 [Mungert Qwen3 8B Q4_0](https://huggingface.co/Mungert/Qwen3-8B-GGUF)（4.61 GB）。先查应用目录下 `models\Qwen3-8B-q4_0.gguf`，也会复用 `%USERPROFILE%\.lmstudio\models\Mungert\Qwen3-8B-GGUF\Qwen3-8B-q4_0.gguf`，不要求安装 LM Studio。
+3. 程序复用 `%ProgramFiles%\PowerShell\7\pwsh.exe` 和对应后端引擎。缺少时从 GitHub 官方 Release 下载 [PowerShell 7.6.7](https://github.com/PowerShell/PowerShell/releases/tag/v7.6.7) 便携版和 [llama.cpp b13559](https://github.com/ggml-org/llama.cpp/releases/tag/b13559)，校验后解压到 `%LOCALAPPDATA%\Programs\Qwen3-OpenCL`。不需要管理员权限，不全局修改 PATH，不安装驱动。第三方组件与模型遵循各自许可证。
+
+下载默认模型前，并行请求 Hugging Face 和 HF-Mirror 同一版本的前 512 KiB，检验区间、总大小和 GGUF 文件头，按实测吞吐量排序。下载失败则尝试下一个测速成功的源。进度显示在窗口底部，下载中退出后再次启动并确认即可从 `.part` 续传。安装包和自动下载的模型在启用前都要通过固定大小和 SHA-256 校验。网络失败时检查下载代理并重试；如果提示已有目录不完整，请先移走对应残留目录再试。
 
 | Windows 架构 | llama.cpp 压缩包 | `%LOCALAPPDATA%\Programs\Qwen3-OpenCL` 下的目录 |
 | --- | --- | --- |
 | ARM64（骁龙 Adreno，默认 OpenCL） | `llama-b13559-bin-win-opencl-adreno-arm64.zip` | `llama-b13559-opencl` |
+| ARM64（可选 CPU） | `llama-b13559-bin-win-cpu-arm64.zip` | `llama-b13559-cpu-arm64` |
 | AMD64（Intel / AMD，默认 CPU） | `llama-b13559-bin-win-cpu-x64.zip` | `llama-x64` |
-| AMD64（可选 Vulkan） | `llama-b13559-bin-win-vulkan-x64.zip` | `llama-x64` |
+| AMD64（可选 Vulkan） | `llama-b13559-bin-win-vulkan-x64.zip` | `llama-b13559-vulkan-x64` |
 
-AMD64 二选一。需要 GPU 时使用 Vulkan 包和支持 Vulkan 的驱动，在「设置」选择 Vulkan、保存并重启模型。程序指定 `Vulkan0`，可用 `llama-server.exe --list-devices` 检查设备名。CPU 模式始终禁用 GPU 卸载。更换引擎包前请先关闭模型服务。
+在「设置」切换后端，保存并重启模型，缺少的引擎包会自动下载。AMD64 GPU 需支持 Vulkan 的驱动，程序指定 `Vulkan0`。ARM64 非 Adreno 设备或没有 GPU 驱动时请选择 CPU。CPU 模式始终禁用 GPU 卸载。
 
 ## 使用
 
@@ -47,6 +49,9 @@ AMD64 二选一。需要 GPU 时使用 Vulkan 包和支持 Vulkan 的驱动，�
 顶部「设置」中拖动滑块或点击数值编辑。「保存设置」写入 `%LOCALAPPDATA%\Programs\Qwen3-OpenCL\Rust` 下的 `settings.json`（ARM64）或 `settings-x64.json`（AMD64）。「恢复默认」只修改草稿，需再保存。
 
 - 温度、Top P、回复上限从下一次模型请求开始应用。
+- 「当前运行」显示连接时核实的模型与引擎完整路径、量化、上下文和可读取的启动参数，可复制路径。展开「运行环境与配置文件」可查看下次启动的引擎、PowerShell 和设置文件位置。
+- 在「模型来源」浏览或填写 GGUF 绝对路径，也可切回默认模型。底部「保存设置」后，已运行的模型不会自动更换；检查「下次启动模型」后点「重启模型」并确认。指定的路径无效不会自动替换或下载。自选模型会检查扩展名和 GGUF 文件头，是否能加载及支持工具调用取决于模型、模板与引擎。
+- 下载代理仅用于依赖安装和模型下载，独立于网页搜索代理。留空直连，不使用系统代理。
 - 上下文、线程、GPU 层数在助手下次启动模型时生效。保存不会重启已有服务。要立即应用，保存后点「重启模型」并确认，这会中断其他客户端对该服务的请求。
 - 网页搜索代理默认留空，表示直接联网，不使用系统或环境变量代理。保存后从下一次搜索生效，不影响本地模型。只使用 Bing RSS。
 
@@ -57,10 +62,10 @@ AMD64 二选一。需要 GPU 时使用 Vulkan 包和支持 Vulkan 的驱动，�
 ```powershell
 cargo test --locked
 cargo build --release --locked
-.\target\release\qwen-lite.exe --proxy http://127.0.0.1:20800
+.\target\release\qwen-lite.exe
 ```
 
-示例中的 `--proxy` 可省略。不指定参数时使用已保存配置。新实例的 `--proxy` 优先于配置文件，点击保存时会一起写入。仅接受不含凭据、路径、查询参数或片段的 HTTP(S) 地址。
+首次启动时，网页搜索和下载代理均为空，默认直连。后续启动使用已保存配置。可用 `--proxy <地址>` 临时覆盖网页搜索代理，点击保存时会一起写入。仅接受不含凭据、路径、查询参数或片段的 HTTP(S) 地址。
 
 搜索结果卡片上的域名链接会在系统浏览器中打开，浏览器使用自己的代理设置。
 
@@ -71,3 +76,5 @@ rustup target add aarch64-pc-windows-msvc x86_64-pc-windows-msvc
 cargo build --release --locked --target aarch64-pc-windows-msvc
 cargo build --release --locked --target x86_64-pc-windows-msvc
 ```
+
+准备发布包时，用 PowerShell 运行 `.\package.ps1`。可用 `-RedistRoot` 指定 Visual Studio 的 `VC\Redist\MSVC` 目录。脚本在 `target\packages` 生成两个架构的 ZIP 和 `SHA256SUMS.txt`，不上传或发布。分发前请确认符合 Microsoft Visual C++ 运行库再分发许可。

@@ -1,0 +1,456 @@
+use crate::settings::{Backend, MODEL, Settings, base};
+use anyhow::{Context, Result, bail, ensure};
+use reqwest::{
+    Proxy, StatusCode,
+    blocking::Client,
+    header::{CONTENT_RANGE, RANGE},
+};
+use sha2::{Digest, Sha256};
+use std::{
+    env,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+pub const MODEL_SIZE: u64 = 4_614_305_248;
+const MODEL_HASH: &str = "a6bc75d3adf4fc9b0b2b4810bbc2f523dbe961a0d92d3d4c5344242e7757cb1b";
+const REV: &str = "4efb09e6cf66d8529674c1112363121b90ab7d1e";
+const SAMPLE: u64 = 512 * 1024;
+const MIB: u64 = 1024 * 1024;
+type Report<'a> = dyn Fn(String) + 'a;
+
+struct Package {
+    directory: &'static str,
+    file: &'static str,
+    url: String,
+    size: u64,
+    hash: &'static str,
+}
+
+fn engine_package(backend: Backend) -> Package {
+    let (directory, variant, size, hash) = match backend {
+        #[cfg(target_arch = "aarch64")]
+        Backend::OpenCL => (
+            "llama-b13559-opencl",
+            "opencl-adreno-arm64",
+            16854799,
+            "54794cb96a7edfb238e34212171166fded33d84ae70f8004904da472e93034d3",
+        ),
+        #[cfg(target_arch = "aarch64")]
+        Backend::Cpu => (
+            "llama-b13559-cpu-arm64",
+            "cpu-arm64",
+            15559559,
+            "f70430b18f0005572e36eca161ea98446b8ec534d576eba19bdd8195831c28cd",
+        ),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Cpu => (
+            "llama-x64",
+            "cpu-x64",
+            27737702,
+            "12006875947be52fd210d0b764162e86838ad7624d6e837f9978f5da8a8c8344",
+        ),
+        #[cfg(target_arch = "x86_64")]
+        Backend::Vulkan => (
+            "llama-b13559-vulkan-x64",
+            "vulkan-x64",
+            31118973,
+            "4d21c498e36e6ae685ad5a42deffb3b1824957e4fce7b522069fa341ee137031",
+        ),
+    };
+    Package {
+        directory,
+        file: "llama-server.exe",
+        url: format!(
+            "https://github.com/ggml-org/llama.cpp/releases/download/b13559/llama-b13559-bin-win-{variant}.zip"
+        ),
+        size,
+        hash,
+    }
+}
+
+fn ps_package() -> Package {
+    let (arch, size, hash) = if cfg!(target_arch = "aarch64") {
+        (
+            "arm64",
+            99570891,
+            "119bd9221254ef3637523cb1990797618f5fd68848b57de40f12b561d743149e",
+        )
+    } else {
+        (
+            "x64",
+            106364316,
+            "d2f952ebdbf24386cb8923553aa58e41a846db35a6155ea04c58142a4b16dbb7",
+        )
+    };
+    Package {
+        directory: if cfg!(target_arch = "aarch64") {
+            "pwsh-7.6.7-arm64"
+        } else {
+            "pwsh-7.6.7-x64"
+        },
+        file: "pwsh.exe",
+        url: format!(
+            "https://github.com/PowerShell/PowerShell/releases/download/v7.6.7/PowerShell-7.6.7-win-{arch}.zip"
+        ),
+        size,
+        hash,
+    }
+}
+
+pub fn engine(backend: Backend) -> Result<PathBuf> {
+    let pkg = engine_package(backend);
+    Ok(base()?.join(pkg.directory).join(pkg.file))
+}
+
+pub fn powershell() -> Result<PathBuf> {
+    let system = PathBuf::from(env::var("ProgramFiles")?).join(r"PowerShell\7\pwsh.exe");
+    if system.is_file() {
+        return Ok(system);
+    }
+    let pkg = ps_package();
+    Ok(base()?.join(pkg.directory).join(pkg.file))
+}
+
+fn client(proxy: &str) -> Result<Client> {
+    let mut builder = Client::builder()
+        .https_only(true)
+        .no_proxy()
+        .user_agent(concat!("rust-llm-lite-studio/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(600));
+    if !proxy.is_empty() {
+        builder = builder.proxy(Proxy::all(proxy)?);
+    }
+    Ok(builder.build()?)
+}
+
+fn probe(client: &Client, url: &str) -> Result<f64> {
+    let start = Instant::now();
+    let mut response = client
+        .get(url)
+        .header(RANGE, format!("bytes=0-{}", SAMPLE - 1))
+        .timeout(Duration::from_secs(16))
+        .send()?
+        .error_for_status()?;
+    ensure!(
+        response.status() == StatusCode::PARTIAL_CONTENT
+            && response
+                .headers()
+                .get(CONTENT_RANGE)
+                .is_some_and(|v| v == format!("bytes 0-{}/{MODEL_SIZE}", SAMPLE - 1).as_str()),
+        "服务器未返回正确的模型区间"
+    );
+    let mut sample = vec![0; SAMPLE as usize];
+    response.read_exact(&mut sample)?;
+    ensure!(sample.starts_with(b"GGUF"), "无效的 GGUF 数据");
+    Ok(SAMPLE as f64 / start.elapsed().as_secs_f64() / MIB as f64)
+}
+
+fn mirrors(client: &Client, report: &Report) -> Result<Vec<String>> {
+    report("正在并行测速：Hugging Face / HF-Mirror".into());
+    let urls = ["huggingface.co", "hf-mirror.com"]
+        .map(|host| format!("https://{host}/Mungert/Qwen3-8B-GGUF/resolve/{REV}/{MODEL}"));
+    let mut ranked = vec![];
+    let mut notes = vec![];
+    std::thread::scope(|scope| -> Result<()> {
+        let tasks = urls
+            .each_ref()
+            .map(|url| scope.spawn(|| probe(client, url)));
+        for (url, task) in urls.iter().zip(tasks) {
+            let host = reqwest::Url::parse(url)?.host_str().unwrap().to_owned();
+            match task.join().map_err(|_| anyhow::anyhow!("测速线程退出"))? {
+                Ok(speed) => {
+                    notes.push(format!("{host} {speed:.2} MiB/s"));
+                    ranked.push((speed, url.clone()));
+                }
+                Err(e) => notes.push(format!("{host} 测速失败：{e:#}")),
+            }
+        }
+        Ok(())
+    })?;
+    ensure!(
+        !ranked.is_empty(),
+        "{}。请检查下载代理或指定本地模型",
+        notes.join("；")
+    );
+    ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+    report(notes.join("；"));
+    Ok(ranked.into_iter().map(|(_, url)| url).collect())
+}
+
+fn verify(path: &Path, size: u64, hash: &str) -> Result<()> {
+    let mut file = File::open(path)?;
+    ensure!(file.metadata()?.len() == size, "下载文件长度错误");
+    let mut digest = Sha256::new();
+    std::io::copy(&mut file, &mut digest)?;
+    ensure!(
+        format!("{:x}", digest.finalize()) == hash,
+        "SHA-256 校验失败"
+    );
+    Ok(())
+}
+
+fn download(
+    client: &Client,
+    url: &str,
+    dest: &Path,
+    size: u64,
+    hash: &str,
+    report: &Report,
+) -> Result<()> {
+    let part = dest.with_extension("part");
+    let mut file = OpenOptions::new().create(true).append(true).open(&part)?;
+    let mut offset = file.metadata()?.len();
+    ensure!(offset <= size, "临时文件异常，请移走 {}", part.display());
+    let parsed = reqwest::Url::parse(url)?;
+    let host = parsed.host_str().context("无下载主机")?;
+    let name = dest.file_name().context("无目标文件名")?.to_string_lossy();
+    let started = Instant::now();
+    let mut last = started;
+    let mut received = 0u64;
+    let mut buf = vec![0; 256 * 1024];
+    report(format!("正在下载 {name} · {host}"));
+    while offset < size {
+        let end = (offset + 64 * MIB).min(size) - 1;
+        let mut response = client
+            .get(url)
+            .header(RANGE, format!("bytes={offset}-{end}"))
+            .send()?
+            .error_for_status()?;
+        let limit = if response.status() == StatusCode::PARTIAL_CONTENT {
+            ensure!(
+                response
+                    .headers()
+                    .get(CONTENT_RANGE)
+                    .is_some_and(|v| v == format!("bytes {offset}-{end}/{size}").as_str()),
+                "下载区间不匹配"
+            );
+            end + 1
+        } else {
+            ensure!(
+                offset == 0
+                    && response.status() == StatusCode::OK
+                    && response.content_length() == Some(size),
+                "服务器不支持断点续传"
+            );
+            size
+        };
+        while offset < limit {
+            let n = response.read(&mut buf)?;
+            ensure!(
+                n > 0 && offset + n as u64 <= limit,
+                "下载数据中断或超出范围"
+            );
+            file.write_all(&buf[..n])?;
+            offset += n as u64;
+            received += n as u64;
+            if last.elapsed() >= Duration::from_millis(500) {
+                report(format!(
+                    "{host} · {name} · {:.1}%  {}/{} MiB  {:.2} MiB/s",
+                    offset as f64 * 100. / size as f64,
+                    offset / MIB,
+                    size / MIB,
+                    received as f64 / MIB as f64 / started.elapsed().as_secs_f64()
+                ));
+                last = Instant::now();
+            }
+        }
+    }
+    file.sync_all()?;
+    drop(file);
+    report(format!("校验 SHA-256 · {name}"));
+    if let Err(e) = verify(&part, size, hash) {
+        fs::remove_file(&part)?;
+        return Err(e);
+    }
+    ensure!(!dest.exists(), "目标文件已存在，未覆盖：{}", dest.display());
+    fs::hard_link(&part, dest)?;
+    fs::remove_file(part)?;
+    Ok(())
+}
+
+fn unpack(client: &Client, root: &Path, pkg: Package, report: &Report) -> Result<()> {
+    let target = root.join(pkg.directory);
+    ensure!(
+        !target.exists(),
+        "运行库目录不完整，请移走后重试：{}",
+        target.display()
+    );
+    let archive = root.join(format!("{}.zip", pkg.directory));
+    if archive.is_file() {
+        verify(&archive, pkg.size, pkg.hash)?;
+    } else {
+        download(client, &pkg.url, &archive, pkg.size, pkg.hash, report)?;
+    }
+    report(format!("正在安装 {}", pkg.directory));
+    let staging = tempfile::tempdir_in(root)?;
+    zip::ZipArchive::new(File::open(&archive)?)?.extract(staging.path())?;
+    ensure!(
+        staging.path().join(pkg.file).is_file(),
+        "压缩包中缺少 {}",
+        pkg.file
+    );
+    fs::rename(staging.path(), target)?;
+    fs::remove_file(archive)?;
+    Ok(())
+}
+
+fn install_model(client: &Client, model: &Path, report: &Report) -> Result<()> {
+    fs::create_dir_all(model.parent().context("模型目录无效")?)?;
+    let mut errors = vec![];
+    for url in mirrors(client, report)? {
+        match download(client, &url, model, MODEL_SIZE, MODEL_HASH, report) {
+            Ok(()) => return Ok(()),
+            Err(e) => {
+                let error = format!("{url}：{e:#}");
+                report(error.clone());
+                errors.push(error);
+            }
+        }
+    }
+    bail!("模型下载未完成：{}", errors.join("；"))
+}
+
+fn check_space(root: &Path, model: &Path) -> Result<()> {
+    use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
+    let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+    let mut free = 0u64;
+    // Only the quota available to this user can be used for the download.
+    if unsafe {
+        winapi::um::fileapi::GetDiskFreeSpaceExW(
+            path.as_ptr(),
+            (&raw mut free).cast(),
+            null_mut(),
+            null_mut(),
+        )
+    } == 0
+    {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    let part = model.with_extension("part");
+    let downloaded = if part.try_exists()? {
+        part.metadata()?.len()
+    } else {
+        0
+    };
+    let required = MODEL_SIZE.saturating_sub(downloaded) + 512 * MIB;
+    ensure!(
+        free >= required,
+        "安装磁盘空间不足：需 {} MiB，剩余 {} MiB",
+        required / MIB,
+        free / MIB
+    );
+    Ok(())
+}
+
+pub fn prepare(settings: &Settings, allow_model: bool, report: &Report) -> Result<()> {
+    let model = settings.model()?;
+    let missing = !model.try_exists()? && settings.model_path.is_empty();
+    if missing {
+        ensure!(allow_model, "请选择自动下载或指定本地 GGUF");
+    } else {
+        settings.check_model()?;
+    }
+    let root = base()?;
+    fs::create_dir_all(&root)?;
+    if missing {
+        check_space(&root, &model)?;
+    }
+    let ps = powershell()?;
+    let exe = engine(settings.backend)?;
+    if !missing && ps.is_file() && exe.is_file() {
+        return Ok(());
+    }
+    let client = client(&settings.download_proxy)?;
+    if !ps.is_file() {
+        unpack(&client, &root, ps_package(), report).context("安装 PowerShell 7 失败")?;
+    }
+    if !exe.is_file() {
+        unpack(&client, &root, engine_package(settings.backend), report)
+            .context("安装 llama.cpp 失败")?;
+    }
+    if missing {
+        install_model(&client, &model, report)?;
+    }
+    report("正在启动本地模型…".into());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        io::{BufRead, BufReader},
+        net::TcpListener,
+        process::Command,
+    };
+
+    #[test]
+    fn resume_validates_range_and_hash() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let dest = dir.path().join("model.gguf");
+        let part = dest.with_extension("part");
+        fs::write(&part, b"GG")?;
+        let server = TcpListener::bind("127.0.0.1:0")?;
+        let url = format!("http://{}/model", server.local_addr()?);
+        let sender = std::thread::spawn(move || -> Result<()> {
+            for (range, body) in [("1-2", "UF"), ("2-3", "XX"), ("0-3", "GGUF")] {
+                let (mut socket, _) = server.accept()?;
+                let mut request = String::new();
+                let mut reader = BufReader::new(&socket);
+                while reader.read_line(&mut request)? > 0 && !request.ends_with("\r\n\r\n") {}
+                ensure!(
+                    request.to_lowercase().contains(if body.len() == 2 {
+                        "range: bytes=2-3"
+                    } else {
+                        "range: bytes=0-3"
+                    }),
+                    "断点错误"
+                );
+                write!(
+                    socket,
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {range}/4\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )?;
+            }
+            Ok(())
+        });
+        let client = Client::builder().no_proxy().build()?;
+        let hash = format!("{:x}", Sha256::digest(b"GGUF"));
+        let fetch = || download(&client, &url, &dest, 4, &hash, &|_| {});
+        assert!(fetch().is_err());
+        assert_eq!(fs::read(&part)?, b"GG");
+        assert!(fetch().is_err());
+        assert!(!part.exists() && !dest.exists());
+        fetch()?;
+        assert_eq!(fs::read(dest)?, b"GGUF");
+        sender.join().unwrap()
+    }
+
+    #[test]
+    #[ignore = "downloads official archives and resumes the default model in a temporary directory"]
+    fn live_install() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let report = |s: String| println!("{s}");
+        let client = client("")?;
+        for pkg in [engine_package(Backend::default()), ps_package()] {
+            let exe = root.path().join(pkg.directory).join(pkg.file);
+            unpack(&client, root.path(), pkg, &report)?;
+            ensure!(
+                Command::new(exe).arg("--version").status()?.success(),
+                "程序未能启动"
+            );
+        }
+        let path = root.path().join(MODEL);
+        let original = File::open(Settings::default().check_model()?)?;
+        std::io::copy(
+            &mut original.take(MODEL_SIZE - 16 * MIB),
+            &mut File::create(path.with_extension("part"))?,
+        )?;
+        install_model(&client, &path, &report)?;
+        verify(&path, MODEL_SIZE, MODEL_HASH)
+    }
+}

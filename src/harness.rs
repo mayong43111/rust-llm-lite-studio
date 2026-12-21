@@ -8,13 +8,15 @@ const SEARCH_LIMIT: usize = 3;
 
 pub enum Job {
     Ready,
+    Install(Settings),
     Save(Settings),
     Restart,
     Submit(Vec<Value>),
     Run(Preview),
 }
 pub enum Output {
-    Ready,
+    Ready(agent::RuntimeInfo),
+    Installed(Settings, agent::RuntimeInfo),
     Saved(Settings),
     Text(String),
     Streamed,
@@ -22,17 +24,36 @@ pub enum Output {
 }
 pub struct Agent {
     settings: Settings,
+    active: Settings,
 }
 
 impl Agent {
     pub fn new(settings: Settings) -> Self {
-        Self { settings }
+        Self {
+            active: settings.clone(),
+            settings,
+        }
     }
     pub fn execute(&mut self, job: Job, emit: impl Fn(Update)) -> Result<Output> {
         Ok(match job {
             Job::Ready => {
-                agent::ready(&self.settings)?;
-                Output::Ready
+                crate::install::prepare(&self.settings, false, &|text| {
+                    emit(Update::Progress(text))
+                })?;
+                let info = agent::ready(&self.settings)?;
+                self.active = self.settings.clone();
+                self.active.model_path = info.model.clone();
+                Output::Ready(info)
+            }
+            Job::Install(settings) => {
+                settings.validate()?;
+                crate::install::prepare(&settings, true, &|text| emit(Update::Progress(text)))?;
+                let info = agent::ready(&settings)?;
+                settings.save()?;
+                self.settings = settings.clone();
+                self.active = settings.clone();
+                self.active.model_path = info.model.clone();
+                Output::Installed(settings, info)
             }
             Job::Save(settings) => {
                 settings.save()?;
@@ -40,14 +61,21 @@ impl Agent {
                 Output::Saved(settings)
             }
             Job::Restart => {
-                agent::restart(&self.settings)?;
-                Output::Ready
+                crate::install::prepare(&self.settings, true, &|text| {
+                    emit(Update::Progress(text))
+                })?;
+                let info = agent::restart(&self.settings, &self.active)?;
+                self.active = self.settings.clone();
+                self.active.model_path = info.model.clone();
+                Output::Ready(info)
             }
             Job::Submit(messages) => {
+                let mut settings = self.settings.clone();
+                settings.model_path.clone_from(&self.active.model_path);
                 let result = run_turn(
                     messages,
                     |messages, remaining| {
-                        agent::auto(messages, remaining, &self.settings, |s| {
+                        agent::auto(messages, remaining, &settings, |s| {
                             emit(Update::Delta(s.into()))
                         })
                         .context("智能助手请求失败")

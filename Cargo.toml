@@ -20,7 +20,10 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-winapi = { version = "0.3", features = ["winuser", "synchapi", "winbase", "errhandlingapi", "winerror"] }
+sha2 = "0.10"
+zip = { version = "4", default-features = false, features = ["deflate"] }
+tempfile = "3"
+winapi = { version = "0.3", features = ["winuser", "synchapi", "winbase", "errhandlingapi", "winerror", "fileapi", "commdlg"] }
 
 [profile.release]
 strip = true

@@ -1,12 +1,13 @@
-use crate::settings::{Backend, ENGINE, Settings};
+use crate::{
+    install,
+    settings::{Backend, Settings, base},
+};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{Proxy, Url, blocking::Client, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
-    env,
     io::{BufRead, BufReader, Read},
     os::windows::process::CommandExt,
-    path::PathBuf,
     process::{Command, Stdio},
     time::Duration,
 };
@@ -140,22 +141,36 @@ fn local() -> Result<Client> {
         .build()?)
 }
 
+fn runtime(path: std::path::PathBuf) -> Result<Command> {
+    let mut command = Command::new(path);
+    let exe = std::env::current_exe()?;
+    let dir = exe.parent().context("无法定位应用目录")?;
+    if dir.join("msvcp140.dll").is_file() {
+        let old = std::env::var_os("PATH").context("无法读取 PATH")?;
+        command.env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(dir.to_owned()).chain(std::env::split_paths(&old)),
+            )?,
+        );
+    }
+    Ok(command)
+}
 fn powershell() -> Result<Command> {
-    let path = PathBuf::from(env::var_os("ProgramFiles").context("找不到 ProgramFiles")?)
-        .join(r"PowerShell\7\pwsh.exe");
-    let mut ps = Command::new(path);
+    let mut ps = runtime(install::powershell()?)?;
     ps.creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
         .args(["-NoLogo", "-NoProfile", "-NonInteractive"]);
     Ok(ps)
 }
 
-fn worker(action: &str, text: &str) -> Result<String> {
-    let path = PathBuf::from(env::var_os("LOCALAPPDATA").context("找不到 LOCALAPPDATA")?)
-        .join(r"Programs\Qwen3-OpenCL")
-        .join(ENGINE);
-    let out = powershell()?
+fn worker(action: &str, text: &str, settings: Option<&Settings>) -> Result<String> {
+    let mut ps = powershell()?;
+    if let Some(settings) = settings {
+        ps.env("QWEN_ENGINE", install::engine(settings.backend)?)
+            .env("QWEN_MODEL", settings.model()?);
+    }
+    let out = ps
         .env("NO_COLOR", "1")
-        .env("QWEN_ENGINE", path)
         .env("QWEN_ACTION", action)
         .env("QWEN_INPUT", text)
         .args(["-Command", include_str!("worker.ps1")])
@@ -167,27 +182,45 @@ fn worker(action: &str, text: &str) -> Result<String> {
     Ok(format!("{stdout}{stderr}").trim().to_owned())
 }
 
-pub fn restart(settings: &Settings) -> Result<()> {
-    worker("Restart", "")?;
+#[derive(serde::Deserialize)]
+pub struct RuntimeInfo {
+    pub model: String,
+    pub engine: String,
+    pub quantization: Option<String>,
+    pub context: u32,
+    pub device: Option<String>,
+    pub threads: Option<u32>,
+    pub gpu_layers: Option<u32>,
+}
+
+pub fn restart(settings: &Settings, previous: &Settings) -> Result<RuntimeInfo> {
+    worker("Restart", "", Some(previous))?;
     ready(settings)
 }
 
-pub fn ready(settings: &Settings) -> Result<()> {
-    let check = || worker("Ready", "").context("本地模型启动检查失败");
-    if check()? != "QWEN_START_REQUIRED" {
-        return Ok(());
+pub fn ready(settings: &Settings) -> Result<RuntimeInfo> {
+    let check = || -> Result<Option<RuntimeInfo>> {
+        let output = worker("Ready", "", Some(settings)).context("本地模型启动检查失败")?;
+        if output == "QWEN_START_REQUIRED" {
+            return Ok(None);
+        }
+        Ok(Some(
+            serde_json::from_str(&output).context("读取模型运行参数失败")?,
+        ))
+    };
+    if let Some(info) = check()? {
+        return Ok(info);
     }
     // Do not let a long-lived server inherit the readiness worker's output pipes.
-    let base = PathBuf::from(env::var("LOCALAPPDATA")?).join(r"Programs\Qwen3-OpenCL");
+    let base = base()?;
     let log = crate::console::create_log().context("无法创建模型控制台日志")?;
-    let model = PathBuf::from(env::var("USERPROFILE")?)
-        .join(r".lmstudio\models\Mungert\Qwen3-8B-GGUF\Qwen3-8B-q4_0.gguf");
+    let model = settings.check_model()?;
     let layers = if settings.backend == Backend::Cpu {
         0
     } else {
         settings.gpu_layers
     };
-    let mut child = Command::new(base.join(ENGINE))
+    let mut child = runtime(install::engine(settings.backend)?)?
         .arg("-m")
         .arg(model)
         .args([
@@ -235,8 +268,7 @@ pub fn ready(settings: &Settings) -> Result<()> {
             .send()
             .is_ok_and(|r| r.status().is_success())
         {
-            ensure!(check()? != "QWEN_START_REQUIRED", "本机模型服务已退出");
-            return Ok(());
+            return check()?.context("本机模型服务已退出");
         }
         std::thread::sleep(Duration::from_secs(1));
     }
@@ -367,18 +399,19 @@ fn fit_context(
     Ok(())
 }
 
-fn request(mut body: Value) -> Result<impl BufRead> {
+fn request(mut body: Value, settings: &Settings) -> Result<impl BufRead> {
     let client = local()?;
     let props: Value = client
         .get(format!("{API}/props"))
         .send()?
         .error_for_status()?
         .json()?;
+    let expected = settings.model()?;
     ensure!(
-        props["model_alias"]
+        props["model_path"]
             .as_str()
-            .is_some_and(|s| s.ends_with("Qwen3-8B-q4_0.gguf")),
-        "8080 不是预期的本地 Qwen3 模型"
+            .is_some_and(|s| std::path::Path::new(s) == expected),
+        "8080 不是预期的本地模型，请核对模型路径并重启模型"
     );
     let capacity = props["default_generation_settings"]["n_ctx"]
         .as_u64()
@@ -429,7 +462,7 @@ pub fn auto(
             {"type":"function","function":{"name":"shell","description":"提交单行 Windows PowerShell 7 命令供用户审批。","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}
         ]);
     }
-    read_turn(request(body)?, delta)
+    read_turn(request(body, settings)?, delta)
 }
 
 fn query_schema(max: usize) -> Value {
@@ -492,7 +525,7 @@ impl Preview {
     }
 
     pub fn run_approved(self) -> Result<String> {
-        worker("Run", &self.0)
+        worker("Run", &self.0, None)
     }
 }
 

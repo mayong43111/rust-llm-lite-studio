@@ -1,6 +1,6 @@
 use crate::{
     Update,
-    agent::{Preview, source_text},
+    agent::{Preview, RuntimeInfo, source_text},
     console::Console,
     harness::{Job, Output},
     markdown,
@@ -290,7 +290,12 @@ pub struct App {
     pending: Option<Preview>,
     busy: Option<&'static str>,
     running: bool,
-    online: bool,
+    runtime: Option<RuntimeInfo>,
+    setup: bool,
+    local_model: bool,
+    show_proxy: bool,
+    progress: String,
+    startup: bool,
     focus: bool,
 }
 
@@ -368,6 +373,7 @@ impl App {
             s.text_styles
                 .insert(TextStyle::Button, FontId::proportional(14.));
         });
+        let setup = settings.check_model().is_err();
         let (jobs, events) = crate::worker(ctx.clone(), settings.clone());
         let mut app = Self {
             logo: ctx.load_texture("qwen-logo", logo, TextureOptions::LINEAR),
@@ -376,6 +382,8 @@ impl App {
             jobs,
             events,
             saved: settings.clone(),
+            local_model: !settings.model_path.is_empty(),
+            show_proxy: false,
             draft_settings: settings,
             settings_status: None,
             confirming_restart: false,
@@ -391,13 +399,20 @@ impl App {
             pending: None,
             busy: None,
             running: false,
-            online: false,
+            runtime: None,
+            setup,
+            progress: String::new(),
+            startup: false,
             focus: true,
         };
-        app.start(Job::Ready, "正在连接本地模型");
+        if !setup {
+            app.start(Job::Ready, "正在连接本地模型");
+        }
         Ok(app)
     }
     fn start(&mut self, job: Job, status: &'static str) {
+        self.startup = matches!(job, Job::Ready | Job::Install(_));
+        self.progress.clear();
         self.configuring = matches!(job, Job::Save(_) | Job::Restart);
         self.running = matches!(job, Job::Run(_) | Job::Restart | Job::Save(_));
         self.busy = Some(status);
@@ -432,6 +447,7 @@ impl App {
         while let Ok(event) = self.events.try_recv() {
             let messages = &mut self.sessions.current_mut().messages;
             match event {
+                Update::Progress(text) => self.progress = text,
                 Update::Queries(queries) => {
                     self.busy = Some(if queries.len() == 2 {
                         "正在并行检索 Bing"
@@ -448,13 +464,24 @@ impl App {
                 }
                 Update::Delta(s) => messages.last_mut().unwrap().text.push_str(&s),
                 Update::Done(result, secs) => {
+                    let startup = std::mem::take(&mut self.startup);
+                    self.progress.clear();
                     let configuring = std::mem::take(&mut self.configuring);
                     self.running = false;
                     self.busy = None;
                     self.focus = true;
                     match result {
-                        Ok(Output::Ready) => {
-                            self.online = true;
+                        Ok(Output::Installed(settings, info)) => {
+                            self.saved = settings.clone();
+                            self.draft_settings = settings;
+                            self.runtime = Some(info);
+                            self.setup = false;
+                            self.settings_status = None;
+                            self.page = Page::Chat;
+                            continue;
+                        }
+                        Ok(Output::Ready(info)) => {
+                            self.runtime = Some(info);
                             if configuring {
                                 self.settings_status = Some(Ok("模型已按保存的参数启动".into()));
                             }
@@ -468,6 +495,15 @@ impl App {
                             continue;
                         }
                         Err(e) => {
+                            if startup {
+                                self.runtime = None;
+                                if !self.setup {
+                                    self.local_model = !self.draft_settings.model_path.is_empty();
+                                }
+                                self.setup = true;
+                                self.settings_status = Some(Err(format!("{e:#}")));
+                                continue;
+                            }
                             if configuring {
                                 self.settings_status = Some(Err(format!("{e:#}")));
                                 continue;
@@ -670,16 +706,174 @@ impl App {
             }
         });
     }
+    fn setup_page(&mut self, ui: &mut Ui) {
+        let compact = ui.ctx().screen_rect().height() < 630.;
+        let pad = if compact { 20 } else { 32 };
+        Frame::new()
+            .fill(Color32::WHITE)
+            .stroke(Stroke::new(1., LINE))
+            .corner_radius(22)
+            .inner_margin(Margin::symmetric(32, pad))
+            .shadow(Shadow {
+                offset: [0, 6],
+                blur: 24,
+                spread: 0,
+                color: Color32::from_black_alpha(12),
+            })
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = vec2(12., 8.);
+                ui.vertical_centered(|ui| {
+                    mark(ui, &self.logo, if compact { 40. } else { 56. });
+                    ui.label(heading("准备本地模型").size(if compact { 23. } else { 26. }));
+                    ui.label(
+                        RichText::new("选择模型来源，助手会自动安装缺少的运行组件。").color(GRAY),
+                    );
+                });
+                ui.add_space(if compact { 4. } else { 14. });
+                ui.add_enabled_ui(self.busy.is_none(), |ui| self.setup_options(ui));
+                self.setup_action(ui);
+            });
+    }
+    fn setup_options(&mut self, ui: &mut Ui) {
+        ui.columns(2, |cols| {
+            if setup_choice(
+                &mut cols[0],
+                !self.local_model,
+                "\u{e896}",
+                "自动下载",
+                "Qwen3 8B  ·  4.61 GB",
+            ) {
+                self.local_model = false;
+                self.settings_status = None;
+            }
+            if setup_choice(
+                &mut cols[1],
+                self.local_model,
+                "\u{e838}",
+                "使用本地模型",
+                "选择已有的 GGUF 文件",
+            ) {
+                self.local_model = true;
+                self.settings_status = None;
+            }
+        });
+        if self.local_model {
+            ui.horizontal(|ui| {
+                setup_field(
+                    ui,
+                    &mut self.draft_settings.model_path,
+                    "填写 GGUF 文件的完整路径",
+                    ui.available_width() - 98.,
+                );
+                if ui.add_sized([84., 38.], Button::new("浏览…")).clicked() {
+                    select_model(&mut self.draft_settings, &mut self.settings_status);
+                }
+            });
+        }
+        ui.horizontal(|ui| {
+            let arrow = if self.show_proxy {
+                "\u{e70e}"
+            } else {
+                "\u{e70d}"
+            };
+            let proxy = if self.draft_settings.download_proxy.trim().is_empty() {
+                "直连"
+            } else {
+                "已配置"
+            };
+            if quiet(
+                ui,
+                true,
+                RichText::new(format!("下载代理 · {proxy}   {arrow}"))
+                    .size(14.)
+                    .color(GRAY),
+                vec2(0., 30.),
+            )
+            .clicked()
+            {
+                self.show_proxy = !self.show_proxy;
+            }
+            if !self.local_model {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("镜像自动测速  ·  SHA-256 校验")
+                            .size(13.)
+                            .color(GRAY),
+                    )
+                    .on_hover_text(
+                        "比较 Hugging Face 和 HF-Mirror 的实际下载速度，优先使用较快的来源。",
+                    );
+                });
+            }
+        });
+        if self.show_proxy {
+            setup_field(
+                ui,
+                &mut self.draft_settings.download_proxy,
+                "HTTP(S) 代理地址，留空直连",
+                ui.available_width(),
+            );
+        }
+    }
+    fn setup_action(&mut self, ui: &mut Ui) {
+        if let Some(status) = self.busy {
+            ui.horizontal_wrapped(|ui| {
+                ui.spinner();
+                ui.label(if self.progress.is_empty() {
+                    status
+                } else {
+                    &self.progress
+                });
+            });
+        } else {
+            if let Some(Err(error)) = &self.settings_status {
+                ui.colored_label(RED, error);
+            }
+            let label = if self.local_model {
+                "使用本地模型并启动"
+            } else {
+                "自动安装并启动"
+            };
+            let valid = !self.local_model
+                || !self
+                    .draft_settings
+                    .model_path
+                    .trim()
+                    .trim_matches('"')
+                    .trim()
+                    .is_empty();
+            let start = ui
+                .vertical_centered(|ui| {
+                    primary_sized(ui, valid, label, vec2(ui.available_width(), 44.))
+                })
+                .inner;
+            if start.clicked() {
+                self.settings_status = None;
+                let mut settings = self.draft_settings.clone();
+                if !self.local_model {
+                    settings.model_path.clear();
+                }
+                settings.trim_fields();
+                self.start(Job::Install(settings), "正在准备运行环境");
+            }
+        }
+    }
     fn settings_page(&mut self, ui: &mut Ui) {
         let idle = self.busy.is_none() && self.pending.is_none();
         ui.set_width(ui.available_width());
         ui.label(heading("模型与联网设置"));
         ui.add_space(4.);
+        if let Some(info) = &self.runtime {
+            runtime_card(ui, info, &self.saved);
+            ui.add_space(6.);
+        }
         ui.add_enabled_ui(idle && !self.confirming_restart, |ui| {
             ui.spacing_mut().button_padding.y = 3.;
             ui.spacing_mut().item_spacing.y = 6.;
             ui.visuals_mut().selection.bg_fill = GREEN;
             let s = &mut self.draft_settings;
+            model_fields(ui, s, &mut self.settings_status, self.runtime.as_ref());
             settings_card(
                 ui,
                 "推理参数",
@@ -749,9 +943,31 @@ impl App {
                 },
             );
         });
+        ui.collapsing("运行环境与配置文件", |ui| {
+            for (label, path) in [
+                ("下次启动引擎", crate::install::engine(self.saved.backend)),
+                ("PowerShell", crate::install::powershell()),
+                ("设置文件", Settings::path()),
+            ] {
+                match path {
+                    Ok(path) => path_row(ui, label, &path.to_string_lossy()),
+                    Err(e) => {
+                        ui.colored_label(RED, format!("{label}：{e:#}"));
+                    }
+                }
+            }
+        });
+    }
+    fn settings_actions(&mut self, ui: &mut Ui) {
+        let idle = self.busy.is_none() && self.pending.is_none();
         let dirty = self.saved != self.draft_settings;
         if self.confirming_restart {
             ui.colored_label(RED, "重启会中断其他客户端正在使用的本机 8080 模型服务。");
+            if self.saved.model_path.is_empty()
+                && self.saved.model().is_ok_and(|path| !path.exists())
+            {
+                ui.label("默认模型不存在。确认后将先自动下载并校验 Qwen3 8B（4.61 GB）。");
+            }
             ui.horizontal(|ui| {
                 if ui.button("取消").clicked() {
                     self.confirming_restart = false;
@@ -760,18 +976,21 @@ impl App {
                 {
                     self.confirming_restart = false;
                     self.settings_status = None;
-                    self.online = false;
+                    self.runtime = None;
                     self.start(Job::Restart, "重启模型中…");
                 }
             });
         } else {
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, idle && dirty, "保存设置").clicked() {
-                    self.draft_settings.proxy = self.draft_settings.proxy.trim().to_owned();
+                    self.draft_settings.trim_fields();
+                    if self.setup {
+                        self.local_model = !self.draft_settings.model_path.is_empty();
+                    }
                     self.settings_status = None;
                     self.start(Job::Save(self.draft_settings.clone()), "正在保存…");
                 }
-                if action(ui, idle && !dirty, Button::new("重启模型"))
+                if action(ui, idle && !dirty && !self.setup, Button::new("重启模型"))
                     .on_disabled_hover_text("请先保存设置或等待任务完成")
                     .clicked()
                 {
@@ -869,7 +1088,7 @@ impl App {
                             .corner_radius(8)
                             .inner_margin(Margin::symmetric(10, 5))
                             .show(ui, |ui| {
-                                ui.label(RichText::new("\u{e950}   Qwen3 8B").size(14.).color(INK))
+                                ui.label(RichText::new("\u{e950}   本地模型").size(14.).color(INK))
                                     .on_hover_text("llama.cpp  ·  本地模型");
                             });
                     }
@@ -1108,6 +1327,276 @@ impl App {
     }
 }
 
+fn setup_choice(ui: &mut Ui, selected: bool, icon: &str, title: &str, detail: &str) -> bool {
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 84.), Sense::click());
+    let hover = response.hovered() || response.has_focus();
+    let painter = ui.painter();
+    let fill = if selected {
+        Color32::from_rgb(239, 250, 246)
+    } else if hover {
+        PAPER
+    } else {
+        Color32::WHITE
+    };
+    let stroke = if selected || hover { GREEN } else { LINE };
+    painter.rect(
+        rect,
+        14,
+        fill,
+        Stroke::new(if selected { 1.6 } else { 1. }, stroke),
+        StrokeKind::Inside,
+    );
+    let center = rect.left_center() + vec2(34., 0.);
+    painter.circle_filled(center, 20., if selected { MINT } else { PAPER });
+    painter.text(
+        center,
+        Align2::CENTER_CENTER,
+        icon,
+        FontId::proportional(21.),
+        if selected { GREEN } else { GRAY },
+    );
+    painter.text(
+        center + vec2(32., -12.),
+        Align2::LEFT_CENTER,
+        title,
+        FontId::new(16., markdown::bold_family()),
+        INK,
+    );
+    painter.text(
+        center + vec2(32., 13.),
+        Align2::LEFT_CENTER,
+        detail,
+        FontId::proportional(13.),
+        GRAY,
+    );
+    let dot = rect.right_top() + vec2(-20., 21.);
+    painter.circle_stroke(
+        dot,
+        7.,
+        Stroke::new(
+            1.4,
+            if selected {
+                GREEN
+            } else {
+                Color32::from_rgb(185, 195, 203)
+            },
+        ),
+    );
+    if selected {
+        painter.circle_filled(dot, 4., GREEN);
+    }
+    response.widget_info(|| {
+        WidgetInfo::selected(WidgetType::RadioButton, ui.is_enabled(), selected, title)
+    });
+    response.clicked()
+}
+
+fn setup_field(ui: &mut Ui, value: &mut String, hint: &str, width: f32) {
+    let field = Frame::new()
+        .fill(Color32::WHITE)
+        .stroke(Stroke::new(1., LINE))
+        .inner_margin(Margin::symmetric(12, 9))
+        .corner_radius(9)
+        .show(ui, |ui| {
+            ui.add(
+                TextEdit::singleline(value)
+                    .frame(false)
+                    .desired_width(width - 26.)
+                    .hint_text(RichText::new(hint).color(GRAY)),
+            )
+        });
+    field_outline(ui, field.response.rect, 9, field.inner.has_focus());
+}
+
+fn pick_model() -> anyhow::Result<Option<String>> {
+    use winapi::um::{commdlg::*, winuser::GetActiveWindow};
+    let mut buffer = vec![0u16; 32768];
+    let filter = crate::wide("GGUF (*.gguf)\0*.gguf\0");
+    // The dialog borrows both UTF-16 buffers for this synchronous call.
+    let mut dialog: OPENFILENAMEW = unsafe { std::mem::zeroed() };
+    dialog.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
+    dialog.hwndOwner = unsafe { GetActiveWindow() };
+    dialog.lpstrFilter = filter.as_ptr();
+    dialog.lpstrFile = buffer.as_mut_ptr();
+    dialog.nMaxFile = buffer.len() as u32;
+    dialog.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+    if unsafe { GetOpenFileNameW(&mut dialog) } == 0 {
+        let error = unsafe { CommDlgExtendedError() };
+        anyhow::ensure!(error == 0, "无法打开模型选择窗口（{error}）");
+        return Ok(None);
+    }
+    let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+    Ok(Some(String::from_utf16(&buffer[..end])?))
+}
+
+fn select_model(s: &mut Settings, status: &mut Option<Result<String, String>>) {
+    match pick_model() {
+        Ok(Some(path)) => {
+            s.model_path = path;
+            *status = None;
+        }
+        Ok(None) => {}
+        Err(e) => *status = Some(Err(format!("{e:#}"))),
+    }
+}
+
+fn path_row(ui: &mut Ui, label: &str, path: &str) {
+    ui.horizontal_top(|ui| {
+        ui.add_sized(
+            [94., 24.],
+            Label::new(RichText::new(label).size(14.).color(GRAY)),
+        );
+        ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            if quiet(
+                ui,
+                true,
+                RichText::new("\u{e8c8}").color(GREEN).size(16.),
+                vec2(32., 24.),
+            )
+            .on_hover_text("复制完整路径")
+            .clicked()
+            {
+                copy_text(ui.ctx(), path.to_owned());
+            }
+            ui.vertical(|ui| {
+                ui.add_space(2.);
+                ui.add(
+                    Label::new(RichText::new(path).size(14.).color(INK))
+                        .wrap()
+                        .selectable(true),
+                );
+            });
+        });
+    });
+}
+
+fn runtime_card(ui: &mut Ui, info: &RuntimeInfo, saved: &Settings) {
+    let mut values = vec![];
+    if let Some(device) = &info.device {
+        values.push(if device == "none" {
+            "CPU".to_owned()
+        } else {
+            device.clone()
+        });
+    }
+    if let Some(quant) = &info.quantization {
+        values.push(quant.clone());
+    }
+    values.push(format!("上下文 {}", info.context));
+    if let Some(threads) = info.threads {
+        values.push(format!("{threads} 线程"));
+    }
+    if let Some(layers) = info.gpu_layers {
+        values.push(format!("GPU 层参数 {layers}"));
+    }
+    Frame::new()
+        .fill(Color32::from_rgb(239, 250, 246))
+        .corner_radius(14)
+        .inner_margin(16)
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                ui.label(heading("当前运行").size(15.).color(GREEN));
+                ui.label(RichText::new(values.join("  ·  ")).size(14.).color(INK));
+            });
+            ui.add_space(4.);
+            path_row(ui, "模型文件", &info.model);
+            path_row(ui, "推理引擎", &info.engine);
+            if let Ok(path) = saved.model() {
+                let changed = path != std::path::Path::new(&info.model);
+                let layers = if saved.backend == Backend::Cpu {
+                    0
+                } else {
+                    saved.gpu_layers
+                };
+                if changed
+                    || saved.context != info.context
+                    || info.threads.is_some_and(|n| n != saved.threads)
+                    || info.gpu_layers.is_some_and(|n| n != layers)
+                    || info
+                        .device
+                        .as_deref()
+                        .is_some_and(|d| d != saved.backend.device())
+                {
+                    ui.separator();
+                    ui.label(
+                        RichText::new("已保存的启动设置与当前运行不同，重启模型后生效。")
+                            .color(GREEN)
+                            .size(14.),
+                    );
+                    if changed {
+                        path_row(ui, "下次启动模型", &path.to_string_lossy());
+                    }
+                }
+            }
+        });
+}
+
+fn model_fields(
+    ui: &mut Ui,
+    s: &mut Settings,
+    status: &mut Option<Result<String, String>>,
+    runtime: Option<&RuntimeInfo>,
+) {
+    settings_card(
+        ui,
+        "模型来源",
+        "保存后重启模型即可切换，不移动或删除现有文件。",
+        |ui| {
+            let auto = s.model_path.is_empty();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new(if auto {
+                        "自动查找默认模型"
+                    } else {
+                        "自定义 GGUF"
+                    })
+                    .color(GREEN)
+                    .size(14.),
+                );
+                if !auto && ui.link("切回默认模型").clicked() {
+                    s.model_path.clear();
+                }
+            });
+            ui.horizontal(|ui| {
+                setup_field(
+                    ui,
+                    &mut s.model_path,
+                    "输入 GGUF 文件的完整路径，留空使用默认模型",
+                    ui.available_width() - 98.,
+                );
+                if ui.add_sized([84., 38.], Button::new("浏览…")).clicked() {
+                    select_model(s, status);
+                }
+            });
+            if s.model_path.is_empty() {
+                match s.model() {
+                    Ok(path)
+                        if runtime.is_none_or(|info| path != std::path::Path::new(&info.model)) =>
+                    {
+                        path_row(ui, "默认路径", &path.to_string_lossy())
+                    }
+                    Ok(_) => {}
+                    Err(e) => {
+                        ui.colored_label(RED, format!("{e:#}"));
+                    }
+                }
+            }
+            ui.label(
+                RichText::new("下载代理（可选，仅用于安装，留空直连）")
+                    .small()
+                    .color(GRAY),
+            );
+            setup_field(
+                ui,
+                &mut s.download_proxy,
+                "直连（不使用代理）",
+                ui.available_width(),
+            );
+        },
+    );
+}
+
 fn settings_card(ui: &mut Ui, title: &str, hint: &str, fields: impl FnOnce(&mut Ui)) {
     Frame::new()
         .fill(PAPER)
@@ -1245,34 +1734,31 @@ impl eframe::App for App {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if quiet(
                                 ui,
-                                self.busy.is_none() && self.pending.is_none(),
-                                RichText::new(if self.online {
+                                self.busy.is_none() && self.pending.is_none() && !self.setup,
+                                RichText::new(if self.runtime.is_some() {
                                     "●  在线  \u{e72c}"
                                 } else {
                                     "○ 未连接  \u{e72c}"
                                 })
                                 .size(14.)
-                                .color(if self.online {
-                                    GREEN
-                                } else {
-                                    GRAY
-                                }),
+                                .color(if self.runtime.is_some() { GREEN } else { GRAY }),
                                 vec2(94., 34.),
                             )
                             .on_hover_text("重新连接 127.0.0.1:8080")
                             .clicked()
                             {
-                                self.online = false;
+                                self.runtime = None;
                                 self.start(Job::Ready, "正在连接本地模型");
                             }
-                            if quiet(
-                                ui,
-                                self.busy.is_none() && self.pending.is_none(),
-                                RichText::new("\u{e74d}   清空对话").size(14.).color(GRAY),
-                                vec2(96., 34.),
-                            )
-                            .on_hover_text("只清空当前会话的消息和草稿")
-                            .clicked()
+                            if !self.setup
+                                && quiet(
+                                    ui,
+                                    self.busy.is_none() && self.pending.is_none(),
+                                    RichText::new("\u{e74d}   清空对话").size(14.).color(GRAY),
+                                    vec2(96., 34.),
+                                )
+                                .on_hover_text("只清空当前会话的消息和草稿")
+                                .clicked()
                             {
                                 *self.sessions.current_mut() = Session::default();
                                 self.session_changed();
@@ -1291,7 +1777,43 @@ impl eframe::App for App {
                     }
                 });
             });
+        if !(self.progress.is_empty() || self.setup && self.page == Page::Chat) {
+            TopBottomPanel::bottom("installation").show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spinner();
+                    ui.label(&self.progress);
+                });
+            });
+        }
+        if self.setup && self.page == Page::Chat {
+            CentralPanel::default()
+                .frame(panel.fill(PAPER))
+                .show(ctx, |ui| {
+                    let extra = if self.local_model { 48. } else { 0. }
+                        + if self.show_proxy { 48. } else { 0. };
+                    let card_height = if ctx.screen_rect().height() < 630. {
+                        334.
+                    } else {
+                        388.
+                    };
+                    let top = ((ui.available_height() - card_height - extra) / 2.).max(0.);
+                    ScrollArea::vertical().show(ui, |ui| {
+                        ui.add_space(top);
+                        let inset = ((ui.available_width() - 646.) / 2.).max(0.);
+                        centered(ui, inset, |ui| self.setup_page(ui));
+                    });
+                });
+            return;
+        }
         if self.page == Page::Settings {
+            TopBottomPanel::bottom("settings-actions")
+                .frame(
+                    Frame::new()
+                        .fill(Color32::WHITE)
+                        .inner_margin(Margin::symmetric(24, 10))
+                        .stroke(Stroke::new(1., LINE)),
+                )
+                .show(ctx, |ui| self.settings_actions(ui));
             CentralPanel::default().frame(panel).show(ctx, |ui| {
                 ScrollArea::vertical()
                     .id_salt("settings")

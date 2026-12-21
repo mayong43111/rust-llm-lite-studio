@@ -33,9 +33,11 @@ if ($action -eq 'Run') {
 
 if ($action -notin 'Ready','Restart') { throw '未知操作' }
 $exe = $env:QWEN_ENGINE
-$model = "$HOME\.lmstudio\models\Mungert\Qwen3-8B-GGUF\Qwen3-8B-q4_0.gguf"
-foreach ($path in $exe,$model) {
-    if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少文件：$path" }
+$model = $env:QWEN_MODEL
+if ($action -eq 'Ready') {
+    foreach ($path in $exe,$model) {
+        if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少文件：$path" }
+    }
 }
 if (!(Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)) {
     if (Get-NetTCPConnection -State Listen -LocalPort 8080 -ErrorAction SilentlyContinue) {
@@ -45,19 +47,34 @@ if (!(Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object Path
 }
 $api = 'http://127.0.0.1:8080'
 for ($i=0; $i -lt 90; $i++) {
-    $status = curl.exe --noproxy '*' --max-time 2 -s -o NUL -w '%{http_code}' "$api/health"
+    try {
+        $status = (Invoke-WebRequest "$api/health" -NoProxy -TimeoutSec 2 -SkipHttpErrorCheck).StatusCode
+    } catch [System.Net.Http.HttpRequestException], [System.Threading.Tasks.TaskCanceledException] {
+        Start-Sleep 1
+        continue
+    }
     if ($status -eq '200') {
         $owner = (Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 8080).OwningProcess
         $server = Get-Process -Id $owner
         $props = Invoke-RestMethod "$api/props" -NoProxy -TimeoutSec 5
-        if ($server.Path -ne $exe -or $props.model_alias -ne $model) {
-            throw '8080 不是预期的本地 Qwen3 服务。'
+        if ($server.Path -ne $exe -or $props.model_path -ne $model) {
+            throw '8080 不是预期的本地模型服务，请检查路径或关闭原服务。'
         }
         if ($action -eq 'Restart') {
             Stop-Process -Id $server.Id -ErrorAction Stop
             if (!$server.WaitForExit(8000)) { throw '等待模型退出超时' }
+            return
         }
-        return
+        $argsText = $server.CommandLine -replace '"[^"]*"', ''
+        return [ordered]@{
+            model = $props.model_path
+            engine = $server.Path
+            quantization = $props.model_ftype
+            context = $props.default_generation_settings.n_ctx
+            device = if ($argsText -match '\s-dev\s+(\S+)') { $Matches[1] }
+            threads = if ($argsText -match '\s-t\s+(\d+)') { [int]$Matches[1] }
+            gpu_layers = if ($argsText -match '\s-ngl\s+(\d+)') { [int]$Matches[1] }
+        } | ConvertTo-Json -Compress
     }
     Start-Sleep 1
 }
