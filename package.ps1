@@ -1,11 +1,13 @@
 param(
-    [string]$RedistRoot = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC"
+    [string]$RedistRoot = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\2022\BuildTools\VC\Redist\MSVC",
+    [ValidateSet('arm64','x64')]
+    [string[]]$Architecture = @('arm64','x64')
 )
 $ErrorActionPreference = 'Stop'
 Push-Location $PSScriptRoot
 try {
     $output = New-Item -Force -ItemType Directory -Path '.\target\packages'
-    $hashes = foreach ($arch in 'arm64','x64') {
+    $hashes = foreach ($arch in $Architecture) {
         $target = if ($arch -eq 'arm64') { 'aarch64-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
         $crt = Get-ChildItem "$RedistRoot\*\$arch\Microsoft.VC*.CRT" -Directory |
             Where-Object { (Test-Path "$_\msvcp140.dll") -and (Test-Path "$_\vcruntime140.dll") } |

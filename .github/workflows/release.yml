@@ -1,0 +1,80 @@
+name: Windows Release
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and package ${{ matrix.arch }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+          - arch: x64
+            runner: windows-2022
+            target: x86_64-pc-windows-msvc
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Check version and test native build
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install stable-${{ matrix.target }} --profile minimal
+          rustup default stable-${{ matrix.target }}
+          $manifest = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ("v$($manifest.packages[0].version)" -cne $env:GITHUB_REF_NAME) {
+            throw 'Release tag must match the version in Cargo.toml'
+          }
+          cargo test --locked --release --target ${{ matrix.target }}
+      - name: Package portable Windows app
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Redist.14.Latest -property installationPath
+          if (!$vs) { throw 'Visual Studio C++ redistributables not found' }
+          .\package.ps1 -Architecture ${{ matrix.arch }} -RedistRoot "$vs\VC\Redist\MSVC"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-${{ matrix.arch }}
+          path: target/packages/rust-llm-lite-studio-windows-${{ matrix.arch }}.zip
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: windows-*
+          merge-multiple: true
+      - name: Publish both Windows packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          packages=(rust-llm-lite-studio-windows-{arm64,x64}.zip)
+          for archive in "${packages[@]}"; do
+            unzip -tq "$archive"
+            for file in qwen-lite.exe msvcp140.dll vcruntime140.dll; do
+              unzip -Z1 "$archive" | grep -Fx "$file"
+            done
+          done
+          sha256sum "${packages[@]}" > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" "${packages[@]}" SHA256SUMS.txt \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "Qwen 轻助手 $GITHUB_REF_NAME · Windows ARM64 / AMD64" \
+            --notes 'Windows 骁龙设备下载 arm64.zip，Intel / AMD 设备下载 x64.zip。完整解压后运行 qwen-lite.exe。首次启动可自动安装缺少的组件并下载 Qwen3 8B（4.61 GB），也可选择已有 GGUF 模型。' \
+            --generate-notes
