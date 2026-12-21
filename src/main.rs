@@ -2,6 +2,8 @@
 mod agent;
 mod console;
 mod harness;
+mod markdown;
+mod sessions;
 mod settings;
 mod ui;
 
@@ -32,7 +34,6 @@ fn main() {
 enum Update {
     Queries(Vec<String>),
     Sources(Vec<agent::Source>, Vec<String>),
-    Notice(String),
     Delta(String),
     Done(Result<Output>, f32),
 }

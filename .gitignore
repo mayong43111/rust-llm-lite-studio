@@ -1,6 +1,8 @@
 /target/
 settings*.json
 settings*.json.tmp
+sessions*.json
+sessions*.json.tmp
 *.log
 *.gguf
 *.exe

@@ -1,8 +1,10 @@
 use crate::{
     Update,
-    agent::{Preview, Source, source_text},
+    agent::{Preview, source_text},
     console::Console,
-    harness::{Job, Mode, Output},
+    harness::{Job, Output},
+    markdown,
+    sessions::{Message, Session, Sessions},
     settings::{Backend, Settings},
 };
 use eframe::egui::*;
@@ -15,7 +17,7 @@ use std::{
 
 pub(crate) const GREEN: Color32 = Color32::from_rgb(0, 132, 101);
 const MINT: Color32 = Color32::from_rgb(222, 245, 236);
-const PAPER: Color32 = Color32::from_rgb(246, 248, 250);
+pub(crate) const PAPER: Color32 = Color32::from_rgb(246, 248, 250);
 pub(crate) const GRAY: Color32 = Color32::from_rgb(99, 111, 129);
 const INK: Color32 = Color32::from_rgb(29, 38, 52);
 const LINE: Color32 = Color32::from_rgb(228, 232, 237);
@@ -78,48 +80,10 @@ fn mark(ui: &mut Ui, size: f32) {
     }
 }
 
-fn mode_icon(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Auto => "\u{e945}",
-        Mode::Chat => "\u{e8bd}",
-        Mode::Shell => "\u{e756}",
-        Mode::Search => "\u{e774}",
-    }
-}
+const TOOL_HINT: &str = "模型可根据上下文联网搜索，执行命令前由你确认";
 
-fn mode_hint(mode: Mode) -> &'static str {
-    match mode {
-        Mode::Auto => "输入“搜索 …”或在句末加 web search，执行命令前由你确认",
-        Mode::Chat => "仅在本机处理，保留最近两轮对话",
-        Mode::Shell => "输入需求或以 > 开头的命令，核对预览后再执行",
-        Mode::Search => "本地提炼关键词，检索 Bing，再根据摘要回答",
-    }
-}
-
-struct Message {
-    role: &'static str,
-    text: String,
-    time: Option<f32>,
-    error: bool,
-    sources: Vec<Source>,
-    queries: Vec<String>,
-    notices: Vec<String>,
-    rejected: bool,
-}
 impl Message {
-    fn new(role: &'static str, text: impl Into<String>) -> Self {
-        Self {
-            role,
-            text: text.into(),
-            time: None,
-            error: false,
-            sources: vec![],
-            queries: vec![],
-            notices: vec![],
-            rejected: false,
-        }
-    }
-    fn show(&self, ui: &mut Ui, can_summarize: bool) -> bool {
+    fn show(&self, ui: &mut Ui) {
         if self.role == "你" {
             ui.with_layout(Layout::top_down(Align::Max), |ui| {
                 Frame::new()
@@ -142,13 +106,12 @@ impl Message {
                     });
             });
             ui.add_space(12.);
-            return false;
+            return;
         }
         let color = if self.error { RED } else { INK };
-        let mut summarize = false;
         ui.horizontal(|ui| {
             mark(ui, 24.);
-            ui.label(RichText::new(self.role).size(15.).strong().color(color));
+            ui.label(RichText::new(&self.role).size(15.).strong().color(color));
             if let Some(t) = self.time {
                 ui.label(RichText::new(format!("{t:.1} 秒")).small().color(GRAY));
             }
@@ -172,39 +135,13 @@ impl Message {
             if !self.sources.is_empty() {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new(format!("{} 个来源  ·  基于摘要", self.sources.len()))
+                        RichText::new(format!("{} 条搜索结果", self.sources.len()))
                             .small()
                             .color(GRAY),
                     );
                 });
             }
         });
-        if self.role == Mode::Search.name() && self.time.is_none() && self.text.is_empty() {
-            let stage = if self.queries.is_empty() {
-                0
-            } else if self.sources.is_empty() {
-                1
-            } else {
-                2
-            };
-            ui.horizontal(|ui| {
-                for (i, label) in ["理解问题", "检索与去重", "生成回答"].iter().enumerate()
-                {
-                    if i > 0 {
-                        ui.label(RichText::new("›").color(GRAY));
-                    }
-                    if i == stage {
-                        ui.add(Spinner::new().size(13.).color(GREEN));
-                    }
-                    let prefix = if i < stage { "\u{e73e} " } else { "" };
-                    ui.label(
-                        RichText::new(format!("{prefix}{label}"))
-                            .size(14.)
-                            .color(if i <= stage { GREEN } else { GRAY }),
-                    );
-                }
-            });
-        }
         if !self.queries.is_empty() {
             Frame::new()
                 .fill(PAPER)
@@ -233,6 +170,10 @@ impl Message {
                 .inner_margin(if shell { 14 } else { 4 })
                 .fill(fill)
                 .show(ui, |ui| {
+                    if self.role == "智能助手" && !self.error {
+                        markdown::show(ui, &self.text);
+                        return;
+                    }
                     let mut text = RichText::new(&self.text).size(16.);
                     if shell {
                         text = text.monospace().size(14.)
@@ -306,8 +247,6 @@ impl Message {
                                     );
                                 });
                         }
-                        summarize =
-                            action(ui, can_summarize, Button::new("单独概括这组摘要")).clicked();
                     });
             header
                 .header_response
@@ -317,7 +256,6 @@ impl Message {
             ui.colored_label(GRAY, "已拒绝 · 未执行");
         }
         ui.add_space(14.);
-        summarize
     }
 }
 
@@ -337,9 +275,12 @@ pub struct App {
     settings_status: Option<Result<String, String>>,
     confirming_restart: bool,
     configuring: bool,
-    mode: Mode,
-    drafts: [String; 4],
-    messages: Vec<Message>,
+    sessions: Sessions,
+    view_id: u64,
+    rename: Option<String>,
+    deleting: bool,
+    save_at: Option<Instant>,
+    save_error: Option<String>,
     away_from_end: bool,
     jump_to_end: bool,
     pending: Option<Preview>,
@@ -381,6 +322,15 @@ impl App {
                 }
             }
         }
+        for (name, file) in [("segoe-bold", "segoeuib.ttf"), ("yahei-bold", "msyhbd.ttc")] {
+            fonts.font_data.insert(
+                name.into(),
+                FontData::from_owned(fs::read(dir.join(file))?).into(),
+            );
+        }
+        let mut bold = vec!["segoe-bold".into(), "yahei-bold".into()];
+        bold.extend_from_slice(&fonts.families[&FontFamily::Proportional]);
+        fonts.families.insert(markdown::bold_family(), bold);
         ctx.set_fonts(fonts);
         ctx.set_theme(Theme::Light);
         ctx.style_mut(|s| {
@@ -424,11 +374,14 @@ impl App {
             settings_status: None,
             confirming_restart: false,
             configuring: false,
-            mode: Mode::Auto,
-            drafts: Default::default(),
-            messages: vec![],
+            sessions: Sessions::load()?,
+            view_id: 0,
+            rename: None,
+            deleting: false,
+            save_at: None,
+            save_error: None,
             away_from_end: false,
-            jump_to_end: false,
+            jump_to_end: true,
             pending: None,
             busy: None,
             running: false,
@@ -449,7 +402,9 @@ impl App {
                 self.settings_status = Some(Err("后台已停止，请重新启动。".into()));
                 return;
             }
-            self.messages
+            self.sessions
+                .current_mut()
+                .messages
                 .push(Message::new("错误", "后台已停止，请重新启动。"));
         }
     }
@@ -457,26 +412,19 @@ impl App {
         if self.busy.is_some() || self.pending.is_some() {
             return;
         }
-        let text = std::mem::take(&mut self.drafts[self.mode as usize]);
+        let text = std::mem::take(&mut self.sessions.current_mut().draft);
         let text = text.trim();
         if text.is_empty() {
             return;
         }
-        let (mode, request) = self.mode.route(text);
         self.jump_to_end = true;
-        self.messages.push(Message::new("你", text));
-        self.messages.push(Message::new(mode.name(), ""));
-        self.start(
-            Job::Submit(mode, request.into()),
-            match mode {
-                Mode::Shell => "正在准备命令",
-                Mode::Search => "正在本地提炼搜索词",
-                _ => "正在生成回复",
-            },
-        );
+        let history = self.sessions.current_mut().submit(text);
+        self.save_at = Some(Instant::now());
+        self.start(Job::Submit(history), "正在生成回复");
     }
     fn receive(&mut self) {
         while let Ok(event) = self.events.try_recv() {
+            let messages = &mut self.sessions.current_mut().messages;
             match event {
                 Update::Queries(queries) => {
                     self.busy = Some(if queries.len() == 2 {
@@ -484,16 +432,15 @@ impl App {
                     } else {
                         "正在检索 Bing"
                     });
-                    self.messages.last_mut().unwrap().queries = queries;
+                    messages.last_mut().unwrap().queries.extend(queries);
                 }
                 Update::Sources(sources, warnings) => {
-                    self.busy = Some("正在对照摘要回答");
-                    let message = self.messages.last_mut().unwrap();
-                    message.sources = sources;
-                    message.notices = warnings;
+                    self.busy = Some("模型正在处理搜索结果");
+                    let message = messages.last_mut().unwrap();
+                    message.sources.extend(sources);
+                    message.notices.extend(warnings);
                 }
-                Update::Notice(text) => self.messages.last_mut().unwrap().notices.push(text),
-                Update::Delta(s) => self.messages.last_mut().unwrap().text.push_str(&s),
+                Update::Delta(s) => messages.last_mut().unwrap().text.push_str(&s),
                 Update::Done(result, secs) => {
                     let configuring = std::mem::take(&mut self.configuring);
                     self.running = false;
@@ -514,138 +461,124 @@ impl App {
                             ));
                             continue;
                         }
-                        Ok(Output::Cleared) => {
-                            self.messages.clear();
-                            self.drafts = Default::default();
-                            self.away_from_end = false;
-                            self.jump_to_end = false;
-                            continue;
-                        }
                         Err(e) => {
                             if configuring {
                                 self.settings_status = Some(Err(format!("{e:#}")));
                                 continue;
                             }
-                            if self.messages.last().is_none_or(|m| m.time.is_some()) {
-                                self.messages.push(Message::new("连接失败", ""));
+                            if messages.last().is_none_or(|m| m.time.is_some()) {
+                                messages.push(Message::new("连接失败", ""));
                             }
-                            let m = self.messages.last_mut().unwrap();
+                            let m = messages.last_mut().unwrap();
                             m.error = true;
                             m.text.push_str(&format!("\n{e:#}"));
                         }
                         Ok(Output::Review(cmd)) => {
-                            self.messages.last_mut().unwrap().text = cmd.text().into();
+                            messages.last_mut().unwrap().role = "PowerShell".into();
+                            messages.last_mut().unwrap().text = cmd.text().into();
                             self.pending = Some(cmd);
                         }
-                        Ok(Output::Text(s)) => self.messages.last_mut().unwrap().text = s,
+                        Ok(Output::Text(s)) => messages.last_mut().unwrap().text = s,
                         Ok(Output::Streamed) => {}
                     }
-                    self.messages.last_mut().unwrap().time = Some(secs);
+                    messages.last_mut().unwrap().time = Some(secs);
+                    self.save_at = Some(Instant::now());
                 }
             }
         }
     }
-    fn sidebar(&mut self, ui: &mut Ui) {
-        ui.add_space(6.);
-        ui.horizontal(|ui| {
-            ui.add_space(4.);
-            mark(ui, 34.);
-            ui.label(RichText::new("Qwen 轻助手").size(18.).strong());
-        });
-        ui.add_space(28.);
-        ui.add_enabled_ui(self.busy.is_none() && self.pending.is_none(), |ui| {
-            ui.label(RichText::new("   助手").color(GRAY).small());
-            ui.spacing_mut().item_spacing.y = 5.;
-            for mode in Mode::ALL {
-                let active = self.page == Page::Chat && mode == self.mode;
-                let (rect, res) =
-                    ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
-                let painter = ui.painter();
-                if !res.enabled() && res.contains_pointer() {
-                    ui.ctx().set_cursor_icon(CursorIcon::NotAllowed);
-                }
-                if active || res.hovered() || res.has_focus() || res.is_pointer_button_down_on() {
-                    painter.rect_filled(
-                        rect,
-                        10.,
-                        if res.is_pointer_button_down_on() {
-                            PRESSED
-                        } else if active {
-                            MINT
-                        } else {
-                            HOVER
-                        },
-                    );
-                }
-                if res.has_focus() || (active && res.hovered()) {
-                    painter.rect_stroke(rect, 10., Stroke::new(1., GREEN), StrokeKind::Inside);
-                }
-                painter.text(
-                    rect.left_center() + vec2(23., 0.),
-                    Align2::CENTER_CENTER,
-                    mode_icon(mode),
-                    FontId::proportional(17.),
-                    if active { GREEN } else { GRAY },
+    fn session_changed(&mut self) {
+        self.rename = None;
+        self.deleting = false;
+        self.view_id += 1;
+        self.focus = true;
+        self.jump_to_end = true;
+        self.away_from_end = false;
+        self.save_at = Some(Instant::now());
+    }
+    fn session_panel(&mut self, ui: &mut Ui) {
+        ui.set_width(ui.available_width());
+        let idle = self.pending.is_none() && self.busy.is_none();
+        ui.add_enabled_ui(idle, |ui| {
+            if action(
+                ui,
+                true,
+                Button::new(RichText::new("＋  新建会话").color(GREEN))
+                    .fill(MINT)
+                    .min_size(vec2(ui.available_width(), 38.)),
+            )
+            .clicked()
+            {
+                self.sessions.create();
+                self.session_changed();
+            }
+            ui.add_space(6.);
+            ui.label(RichText::new("历史会话").small().color(GRAY));
+            let mut selected = None;
+            let height = (ui.available_height() - 110.).max(60.);
+            ScrollArea::vertical()
+                .id_salt("sessions")
+                .auto_shrink([false, false])
+                .max_height(height)
+                .show(ui, |ui| {
+                    for (i, session) in self.sessions.items.iter().enumerate() {
+                        let active = self.sessions.active == i;
+                        let label =
+                            RichText::new(session.name()).color(if active { GREEN } else { INK });
+                        let button = Button::new(label)
+                            .truncate()
+                            .min_size(vec2(ui.available_width(), 36.))
+                            .fill(if active { Color32::WHITE } else { PAPER });
+                        if ui.add(button).on_hover_text(session.name()).clicked() {
+                            selected = Some(i);
+                        }
+                    }
+                });
+            if let Some(index) = selected {
+                self.sessions.active = index;
+                self.session_changed();
+            }
+            ui.separator();
+            if self.deleting {
+                ui.colored_label(RED, "永久删除当前会话？");
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        self.deleting = false;
+                    }
+                    if ui.button(RichText::new("删除").color(RED)).clicked() {
+                        self.sessions.delete(self.sessions.active);
+                        self.session_changed();
+                    }
+                });
+            } else if let Some(title) = &mut self.rename {
+                let input = ui.add(
+                    TextEdit::singleline(title)
+                        .char_limit(56)
+                        .desired_width(f32::INFINITY),
                 );
-                painter.text(
-                    rect.left_center() + vec2(46., 0.),
-                    Align2::LEFT_CENTER,
-                    mode.name(),
-                    FontId::proportional(15.),
-                    if active { GREEN } else { INK },
-                );
-                if res
-                    .on_hover_cursor(CursorIcon::PointingHand)
-                    .on_hover_text(mode_hint(mode))
-                    .clicked()
-                {
-                    self.mode = mode;
-                    self.page = Page::Chat;
-                    self.confirming_restart = false;
-                    self.focus = true;
-                }
+                let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                let name = title.trim().to_owned();
+                ui.horizontal(|ui| {
+                    if ui.button("取消").clicked() {
+                        self.rename = None;
+                    }
+                    if !name.is_empty() && (ui.button("保存").clicked() || enter) {
+                        self.sessions.current_mut().title = name;
+                        self.rename = None;
+                        self.save_at = Some(Instant::now());
+                    }
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    if ui.button("重命名").clicked() {
+                        self.rename = Some(self.sessions.current().name().into());
+                    }
+                    if ui.button(RichText::new("删除").color(RED)).clicked() {
+                        self.deleting = true;
+                    }
+                });
             }
         });
-        ui.add_space((ui.available_height() - 76.).max(0.));
-        Frame::new()
-            .fill(Color32::WHITE)
-            .inner_margin(12)
-            .corner_radius(12)
-            .stroke(Stroke::new(1., LINE))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new("Qwen3 8B").strong());
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if quiet(
-                                ui,
-                                self.busy.is_none() && self.pending.is_none(),
-                                RichText::new("\u{e72c}").color(GRAY),
-                                Vec2::splat(30.),
-                            )
-                            .on_hover_text("重新连接 127.0.0.1:8080")
-                            .clicked()
-                            {
-                                self.online = false;
-                                self.start(Job::Ready, "正在连接本地模型");
-                            }
-                        });
-                    });
-                    ui.horizontal(|ui| {
-                        ui.colored_label(
-                            if self.online { GREEN } else { GRAY },
-                            if self.online {
-                                "● 在线"
-                            } else {
-                                "○ 未连接"
-                            },
-                        );
-                        ui.label(RichText::new("llama.cpp").small().color(GRAY));
-                    });
-                });
-            });
     }
     fn settings_page(&mut self, ui: &mut Ui) {
         let idle = self.busy.is_none() && self.pending.is_none();
@@ -660,7 +593,7 @@ impl App {
             settings_card(
                 ui,
                 "推理参数",
-                "用于对话和搜索回答。命令生成、关键词提炼保持确定性。",
+                "用于智能助手的模型请求。",
                 |ui| {
                     setting_slider(
                         ui,
@@ -783,16 +716,7 @@ impl App {
     }
     fn composer(&mut self, ui: &mut Ui) {
         let idle = self.busy.is_none() && self.pending.is_none();
-        let follow_up = idle
-            && self.mode == Mode::Auto
-            && self.messages.last().is_some_and(|m| !m.sources.is_empty());
-        let mut switch_search = false;
-        let hint = match self.mode {
-            Mode::Auto => "输入消息，或描述你想完成的操作…",
-            Mode::Shell => "描述操作，或输入 > 加单行命令",
-            Mode::Chat => "向本地模型提问…",
-            Mode::Search => "直接提问或接着上次搜索追问，关键词将发往 Bing…",
-        };
+        let hint = "输入消息，或描述你想完成的操作…";
         let mut send = false;
         let mut focused = false;
         let composer = Frame::new()
@@ -808,7 +732,7 @@ impl App {
             .inner_margin(Margin::symmetric(16, 12))
             .show(ui, |ui| {
                 let w = ui.available_width();
-                let draft = &mut self.drafts[self.mode as usize];
+                let draft = &mut self.sessions.current_mut().draft;
                 ScrollArea::vertical()
                     .id_salt("input")
                     .max_height(90.)
@@ -816,7 +740,7 @@ impl App {
                         ui.set_width(w);
                         let response = ui.add(
                             TextEdit::multiline(draft)
-                                .id_salt(self.mode as usize)
+                                .id_salt(("draft", self.view_id))
                                 .hint_text(
                                     RichText::new(hint).color(Color32::from_rgb(130, 141, 155)),
                                 )
@@ -827,6 +751,9 @@ impl App {
                                 .char_limit(2400)
                                 .return_key(KeyboardShortcut::new(Modifiers::SHIFT, Key::Enter)),
                         );
+                        if response.changed() {
+                            self.save_at = Some(Instant::now() + Duration::from_millis(600));
+                        }
                         if self.focus && idle {
                             response.request_focus();
                             self.focus = false
@@ -848,28 +775,19 @@ impl App {
                         ui.colored_label(RED, "请核对上方命令");
                     } else {
                         ui.label(
-                            RichText::new(format!(
-                                "{}  {}",
-                                mode_icon(self.mode),
-                                self.mode.name()
-                            ))
-                            .size(14.)
-                            .color(GREEN),
+                            RichText::new("Qwen3 8B  ·  llama.cpp")
+                                .size(14.)
+                                .color(GRAY),
                         )
-                        .on_hover_text(mode_hint(self.mode));
+                        .on_hover_text(TOOL_HINT);
                     }
-                    let label = match self.mode {
-                        Mode::Shell => "预览",
-                        Mode::Search => "搜索",
-                        _ => "发送",
-                    };
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         send |= primary(
                             ui,
                             self.busy.is_none()
                                 && self.pending.is_none()
                                 && !draft.trim().is_empty(),
-                            &format!("{label}  \u{e724}"),
+                            "发送  \u{e724}",
                         )
                         .on_disabled_hover_text(if idle {
                             "请先输入内容"
@@ -895,15 +813,6 @@ impl App {
                             {
                                 self.jump_to_end = true;
                             }
-                        } else if follow_up {
-                            switch_search = quiet(
-                                ui,
-                                true,
-                                RichText::new("\u{e774}  继续追问").size(14.).color(GREEN),
-                                vec2(108., 30.),
-                            )
-                            .on_hover_text("切换到网页搜索，参考上一次搜索问题。不会自动发送。")
-                            .clicked();
                         } else if ui.available_width() > 208. && idle {
                             ui.label(
                                 RichText::new("Enter 发送  ·  Shift + Enter 换行")
@@ -915,17 +824,13 @@ impl App {
                 });
             });
         field_outline(ui, composer.response.rect, 18, focused);
-        if switch_search {
-            self.mode = Mode::Search;
-            self.focus = true;
-            ui.ctx().request_repaint();
-        } else if send {
+        if send {
             self.submit()
         }
     }
     fn conversation(&mut self, ui: &mut Ui) {
         ui.set_width(ui.available_width());
-        if self.messages.is_empty() {
+        if self.sessions.current().messages.is_empty() {
             let compact = ui.available_height() < 380.;
             ui.add_space(
                 ((ui.available_height() - if compact { 190. } else { 252. }) * 0.43).max(0.),
@@ -935,55 +840,34 @@ impl App {
                     mark(ui, 54.);
                     ui.add_space(6.);
                 }
-                let title = match self.mode {
-                    Mode::Auto => "今天想做什么？",
-                    Mode::Chat => "有什么想聊的？",
-                    Mode::Shell => "需要执行什么操作？",
-                    Mode::Search => "想查找什么内容？",
-                };
                 ui.label(
-                    RichText::new(title)
+                    RichText::new("今天想做什么？")
                         .size(if compact { 23. } else { 27. })
                         .strong(),
                 );
-                ui.label(RichText::new(mode_hint(self.mode)).size(14.).color(GRAY))
+                ui.label(RichText::new(TOOL_HINT).size(14.).color(GRAY))
                     .on_hover_text(if self.saved.proxy.is_empty() {
                         "搜索：直连（不使用代理）".into()
                     } else {
                         format!("搜索代理：{}", self.saved.proxy)
                     });
                 ui.add_space(if compact { 8. } else { 20. });
-                let examples = match self.mode {
-                    Mode::Auto => [
-                        "列出桌面文件",
+                let examples = [
+                    ("列出桌面文件", "\u{e756}", Color32::from_rgb(56, 105, 186)),
+                    (
                         "搜索 Windows 怎么安装 PowerShell 7？",
-                        "如何整理下载目录？",
-                    ],
-                    Mode::Chat => [
-                        "帮我写一封简短的会议邀请",
-                        "解释一下 OpenCL",
-                        "如何学习 Rust？",
-                    ],
-                    Mode::Shell => ["列出桌面文件", "查看内存占用前五的进程", "> Get-Date"],
-                    Mode::Search => [
-                        "Rust 官方中文教程在哪？",
-                        "Windows 怎么安装 PowerShell 7？",
-                        "ESP32 开发需要哪些工具？",
-                    ],
-                };
+                        "\u{e774}",
+                        Color32::from_rgb(124, 85, 184),
+                    ),
+                    ("如何整理下载目录？", "\u{e8bd}", GREEN),
+                ];
                 let width = ui.available_width().min(680.);
                 ui.allocate_ui_with_layout(
                     vec2(width, 98.),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         let card_width = (width - 2. * ui.spacing().item_spacing.x) / 3.;
-                        for example in examples {
-                            let (mode, _) = self.mode.route(example);
-                            let tint = match mode {
-                                Mode::Shell => Color32::from_rgb(56, 105, 186),
-                                Mode::Search => Color32::from_rgb(124, 85, 184),
-                                _ => GREEN,
-                            };
+                        for (example, glyph, tint) in examples {
                             let (rect, response) =
                                 ui.allocate_exact_size(vec2(card_width, 98.), Sense::click());
                             let emphasized = response.hovered() || response.has_focus();
@@ -1021,7 +905,7 @@ impl App {
                             p.text(
                                 icon,
                                 Align2::CENTER_CENTER,
-                                mode_icon(mode),
+                                glyph,
                                 FontId::proportional(16.),
                                 tint,
                             );
@@ -1044,7 +928,8 @@ impl App {
                                 .on_hover_text("填入输入框，不会自动发送")
                                 .clicked()
                             {
-                                self.drafts[self.mode as usize] = example.into();
+                                self.sessions.current_mut().draft = example.into();
+                                self.save_at = Some(Instant::now());
                                 self.focus = true;
                             }
                         }
@@ -1052,21 +937,9 @@ impl App {
                 );
             });
         }
-        // A summary added by a button below is first laid out on the next frame.
         let jump = std::mem::take(&mut self.jump_to_end);
-        let mut summary = None;
-        for (index, m) in self.messages.iter().enumerate() {
-            let response = ui.push_id(index, |ui| {
-                m.show(ui, self.busy.is_none() && self.pending.is_none())
-            });
-            if response.inner {
-                summary = Some(m.text.clone());
-            }
-        }
-        if let Some(text) = summary {
-            self.messages.push(Message::new("本地摘要", ""));
-            self.start(Job::Summary(text), "正在本地总结");
-            self.jump_to_end = true;
+        for (index, m) in self.sessions.current().messages.iter().enumerate() {
+            ui.push_id(index, |ui| m.show(ui));
         }
         if self.pending.is_some() {
             Frame::new()
@@ -1089,14 +962,24 @@ impl App {
                             || ui.input(|i| i.key_pressed(Key::Escape))
                         {
                             self.pending = None;
-                            self.messages.last_mut().unwrap().rejected = true;
+                            self.sessions
+                                .current_mut()
+                                .messages
+                                .last_mut()
+                                .unwrap()
+                                .rejected = true;
+                            self.save_at = Some(Instant::now());
                             self.jump_to_end = true;
                             self.focus = true;
                         } else if primary(ui, true, "仅执行这一次")
                             .clicked_by(PointerButton::Primary)
                         {
                             let cmd = self.pending.take().unwrap();
-                            self.messages.push(Message::new("执行结果", ""));
+                            self.sessions
+                                .current_mut()
+                                .messages
+                                .push(Message::new("执行结果", ""));
+                            self.save_at = Some(Instant::now());
                             self.jump_to_end = true;
                             self.start(Job::Run(cmd), "PowerShell 正在执行，请等待完成");
                         }
@@ -1150,28 +1033,32 @@ fn primary(ui: &mut Ui, enabled: bool, text: &str) -> Response {
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
         self.receive();
-        if self.running && ctx.input(|i| i.viewport().close_requested()) {
+        let closing = ctx.input(|i| i.viewport().close_requested());
+        if closing || self.save_at.is_some_and(|at| at <= Instant::now()) {
+            self.save_at = None;
+            self.save_error = self
+                .sessions
+                .save()
+                .err()
+                .map(|e| format!("会话保存失败：{e:#}"));
+        }
+        if closing && (self.running || self.save_error.is_some()) {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
         }
-        SidePanel::left("nav")
-            .resizable(false)
-            .exact_width(if ctx.screen_rect().width() < 900. {
-                184.
-            } else {
-                216.
-            })
-            .frame(
-                Frame::new()
-                    .fill(PAPER)
-                    .inner_margin(Margin::symmetric(12, 16)),
-            )
-            .show(ctx, |ui| self.sidebar(ui));
-        let inset =
-            ((ctx.available_rect().width() - 840.) / 2.).max(if ctx.screen_rect().width() < 900. {
-                20.
-            } else {
-                36.
+        if let Some(error) = &self.save_error {
+            TopBottomPanel::top("session_error").show(ctx, |ui| {
+                ui.colored_label(RED, error);
+                ui.horizontal(|ui| {
+                    if ui.button("重试保存").clicked() {
+                        self.save_at = Some(Instant::now());
+                        ctx.request_repaint();
+                    }
+                    if !self.running && ui.button("放弃未保存的更改并退出").clicked() {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                });
             });
+        }
         let panel = Frame::new()
             .fill(Color32::WHITE)
             .inner_margin(Margin::symmetric(24, 18));
@@ -1184,7 +1071,7 @@ impl eframe::App for App {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     for (page, title) in [
-                        (Page::Chat, "\u{e8bd}   对话"),
+                        (Page::Chat, "\u{e945}   智能助手"),
                         (Page::Console, "\u{e756}   运行控制台"),
                         (Page::Settings, "\u{e713}   设置"),
                     ] {
@@ -1219,13 +1106,36 @@ impl eframe::App for App {
                             if quiet(
                                 ui,
                                 self.busy.is_none() && self.pending.is_none(),
+                                RichText::new(if self.online {
+                                    "● 在线  \u{e72c}"
+                                } else {
+                                    "○ 未连接  \u{e72c}"
+                                })
+                                .size(14.)
+                                .color(if self.online {
+                                    GREEN
+                                } else {
+                                    GRAY
+                                }),
+                                vec2(94., 34.),
+                            )
+                            .on_hover_text("重新连接 127.0.0.1:8080")
+                            .clicked()
+                            {
+                                self.online = false;
+                                self.start(Job::Ready, "正在连接本地模型");
+                            }
+                            if quiet(
+                                ui,
+                                self.busy.is_none() && self.pending.is_none(),
                                 RichText::new("\u{e74d}   清空对话").size(14.).color(GRAY),
                                 vec2(96., 34.),
                             )
-                            .on_hover_text("清空所有消息、搜索结果和草稿")
+                            .on_hover_text("只清空当前会话的消息和草稿")
                             .clicked()
                             {
-                                self.start(Job::Clear, "正在清空");
+                                *self.sessions.current_mut() = Session::default();
+                                self.session_changed();
                             }
                         });
                     } else {
@@ -1255,6 +1165,20 @@ impl eframe::App for App {
                 .show(ctx, |ui| self.console.show(ui));
             return;
         }
+        SidePanel::left("history")
+            .resizable(false)
+            .exact_width(if ctx.screen_rect().width() < 900. {
+                184.
+            } else {
+                220.
+            })
+            .frame(
+                Frame::new()
+                    .fill(PAPER)
+                    .inner_margin(Margin::symmetric(12, 16)),
+            )
+            .show(ctx, |ui| self.session_panel(ui));
+        let inset = ((ctx.available_rect().width() - 840.) / 2.).max(20.);
         TopBottomPanel::bottom("compose")
             .show_separator_line(false)
             .frame(
@@ -1273,11 +1197,13 @@ impl eframe::App for App {
                 centered(ui, inset, |ui| {
                     // Follow streaming output, but don't jump to the last card when sources expand.
                     let scroll = ScrollArea::vertical()
-                        .id_salt("conversation")
+                        .id_salt(("conversation", self.view_id))
                         .animated(!self.jump_to_end)
                         .stick_to_bottom(self.busy.is_some() || self.jump_to_end)
                         .auto_shrink([false, false])
-                        .show(ui, |ui| self.conversation(ui));
+                        .show(ui, |ui| {
+                            ui.push_id(self.view_id, |ui| self.conversation(ui))
+                        });
                     let remaining =
                         scroll.content_size.y - scroll.inner_rect.height() - scroll.state.offset.y;
                     let away = remaining > 24.;
@@ -1287,6 +1213,9 @@ impl eframe::App for App {
                     }
                 });
             });
+        if let Some(at) = self.save_at {
+            ctx.request_repaint_after(at.saturating_duration_since(Instant::now()));
+        }
     }
 }
 

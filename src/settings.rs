@@ -59,7 +59,7 @@ impl Default for Settings {
 }
 
 impl Settings {
-    fn path() -> Result<PathBuf> {
+    pub(crate) fn path() -> Result<PathBuf> {
         let name = if cfg!(target_arch = "x86_64") {
             "settings-x64.json"
         } else {
@@ -128,13 +128,15 @@ impl Settings {
 
     pub fn save(&self) -> Result<()> {
         self.validate()?;
-        let path = Self::path()?;
-        fs::create_dir_all(path.parent().context("配置目录无效")?)?;
-        let temp = path.with_extension("json.tmp");
-        fs::write(&temp, serde_json::to_vec_pretty(self)?)?;
-        fs::rename(temp, path).context("无法保存配置")?;
-        Ok(())
+        save_json(Self::path()?, self)
     }
+}
+
+pub(crate) fn save_json(path: PathBuf, value: &impl Serialize) -> Result<()> {
+    fs::create_dir_all(path.parent().context("配置目录无效")?)?;
+    let temp = path.with_extension("json.tmp");
+    fs::write(&temp, serde_json::to_vec_pretty(value)?)?;
+    fs::rename(temp, &path).with_context(|| format!("无法保存 {}", path.display()))
 }
 
 #[cfg(test)]
