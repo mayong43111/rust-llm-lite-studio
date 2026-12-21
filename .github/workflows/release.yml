@@ -2,7 +2,19 @@ name: Windows Release
 
 on:
   push:
-    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag (e.g. v0.1.0)
+        required: true
+        type: string
+
+concurrency:
+  group: windows-release-${{ inputs.tag || github.ref_name }}
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions:
   contents: read
@@ -25,6 +37,7 @@ jobs:
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
       - name: Check version and test native build
         shell: pwsh
@@ -33,7 +46,7 @@ jobs:
           rustup toolchain install stable-${{ matrix.target }} --profile minimal
           rustup default stable-${{ matrix.target }}
           $manifest = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
-          if ("v$($manifest.packages[0].version)" -cne $env:GITHUB_REF_NAME) {
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$' -or "v$($manifest.packages[0].version)" -cne $env:RELEASE_TAG) {
             throw 'Release tag must match the version in Cargo.toml'
           }
           cargo test --locked --release --target ${{ matrix.target }}
@@ -73,8 +86,8 @@ jobs:
             done
           done
           sha256sum "${packages[@]}" > SHA256SUMS.txt
-          gh release create "$GITHUB_REF_NAME" "${packages[@]}" SHA256SUMS.txt \
+          gh release create "$RELEASE_TAG" "${packages[@]}" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Qwen 轻助手 $GITHUB_REF_NAME · Windows ARM64 / AMD64" \
+            --title "Qwen 轻助手 $RELEASE_TAG · Windows ARM64 / AMD64" \
             --notes 'Windows 骁龙设备下载 arm64.zip，Intel / AMD 设备下载 x64.zip。完整解压后运行 qwen-lite.exe。首次启动可自动安装缺少的组件并下载 Qwen3 8B（4.61 GB），也可选择已有 GGUF 模型。' \
             --generate-notes

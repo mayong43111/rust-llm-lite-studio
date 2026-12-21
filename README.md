@@ -82,3 +82,5 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 ## 发布
 
 将 `Cargo.toml` 和 `Cargo.lock` 中的版本更新并提交后，推送对应的 `v主版本.次版本.补丁版本` 标签（例如 `v0.1.0`）。[Windows Release](./.github/workflows/release.yml) 会在 Windows ARM64 和 x64 原生运行器上分别测试、打包。仅当标签与项目版本一致且两个架构都通过时，才创建同一个 GitHub Release，附带两个便携 ZIP 和 `SHA256SUMS.txt`。普通分支推送不会触发发布。
+
+如需手动发布已有标签，在 Actions → Windows Release → Run workflow 中选择 `main`，填写尚未发布的版本标签。构建使用该标签的源码，不覆盖已发布版本。
