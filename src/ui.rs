@@ -15,15 +15,24 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) const GREEN: Color32 = Color32::from_rgb(0, 132, 101);
-const MINT: Color32 = Color32::from_rgb(222, 245, 236);
-pub(crate) const PAPER: Color32 = Color32::from_rgb(246, 248, 250);
+pub(crate) const GREEN: Color32 = Color32::from_rgb(0, 124, 98);
+const MINT: Color32 = Color32::from_rgb(224, 245, 237);
+pub(crate) const PAPER: Color32 = Color32::from_rgb(245, 248, 249);
 pub(crate) const GRAY: Color32 = Color32::from_rgb(99, 111, 129);
 const INK: Color32 = Color32::from_rgb(29, 38, 52);
 const LINE: Color32 = Color32::from_rgb(228, 232, 237);
 const RED: Color32 = Color32::from_rgb(179, 56, 42);
 const HOVER: Color32 = Color32::from_rgb(232, 239, 243);
 const PRESSED: Color32 = Color32::from_rgb(211, 232, 226);
+const ROW_HEIGHT: f32 = 38.;
+const NAV_HEIGHT: f32 = 36.;
+
+pub(crate) fn heading(text: &str) -> RichText {
+    RichText::new(text)
+        .family(markdown::bold_family())
+        .size(20.)
+        .color(INK)
+}
 
 pub(crate) fn copy_text(ctx: &Context, text: String) {
     ctx.copy_text(text);
@@ -62,34 +71,23 @@ pub(crate) fn field_outline(ui: &Ui, rect: Rect, radius: u8, focused: bool) {
     }
 }
 
-fn mark(ui: &mut Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, size * 0.31, GREEN);
-    for (x, y, r) in [(0.45, 0.54, 0.33), (0.74, 0.26, 0.12)] {
-        let center = rect.min + vec2(x, y) * size;
-        for axis in [Vec2::X, Vec2::Y, -Vec2::X, -Vec2::Y] {
-            let tip = axis * r * size;
-            let side = tip.rot90() * 0.34;
-            p.add(Shape::convex_polygon(
-                vec![center + tip, center + side, center - side],
-                Color32::WHITE,
-                Stroke::NONE,
-            ));
-        }
-    }
+fn mark(ui: &mut Ui, logo: &TextureHandle, size: f32) {
+    ui.image((logo.id(), Vec2::splat(size)));
 }
 
 const TOOL_HINT: &str = "模型可根据上下文联网搜索，执行命令前由你确认";
 
 impl Message {
-    fn show(&self, ui: &mut Ui) {
+    fn show(&self, ui: &mut Ui, logo: &TextureHandle) {
         if self.role == "你" {
             ui.with_layout(Layout::top_down(Align::Max), |ui| {
                 Frame::new()
                     .fill(MINT)
-                    .inner_margin(Margin::symmetric(16, 12))
-                    .corner_radius(15)
+                    .inner_margin(Margin::symmetric(16, 10))
+                    .corner_radius(CornerRadius {
+                        ne: 5,
+                        ..CornerRadius::same(16)
+                    })
                     .show(ui, |ui| {
                         ui.set_max_width(ui.available_width() * 0.8);
                         ui.add(
@@ -105,13 +103,18 @@ impl Message {
                         });
                     });
             });
-            ui.add_space(12.);
+            ui.add_space(8.);
             return;
         }
         let color = if self.error { RED } else { INK };
         ui.horizontal(|ui| {
-            mark(ui, 24.);
-            ui.label(RichText::new(&self.role).size(15.).strong().color(color));
+            mark(ui, logo, 28.);
+            ui.label(
+                RichText::new(&self.role)
+                    .size(15.)
+                    .family(markdown::bold_family())
+                    .color(color),
+            );
             if let Some(t) = self.time {
                 ui.label(RichText::new(format!("{t:.1} 秒")).small().color(GRAY));
             }
@@ -255,7 +258,7 @@ impl Message {
         if self.rejected {
             ui.colored_label(GRAY, "已拒绝 · 未执行");
         }
-        ui.add_space(14.);
+        ui.add_space(12.);
     }
 }
 
@@ -266,6 +269,7 @@ enum Page {
     Settings,
 }
 pub struct App {
+    logo: TextureHandle,
     console: Console,
     page: Page,
     jobs: Sender<Job>,
@@ -277,8 +281,8 @@ pub struct App {
     configuring: bool,
     sessions: Sessions,
     view_id: u64,
-    rename: Option<String>,
-    deleting: bool,
+    rename: Option<(usize, String)>,
+    deleting: Option<usize>,
     save_at: Option<Instant>,
     save_error: Option<String>,
     away_from_end: bool,
@@ -291,7 +295,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(ctx: &Context, settings: Settings) -> anyhow::Result<Self> {
+    pub fn new(ctx: &Context, settings: Settings, logo: ColorImage) -> anyhow::Result<Self> {
         let mut fonts = FontDefinitions::default();
         let dir = PathBuf::from(env::var("WINDIR")?).join("Fonts");
         for (name, file) in [
@@ -334,8 +338,8 @@ impl App {
         ctx.set_fonts(fonts);
         ctx.set_theme(Theme::Light);
         ctx.style_mut(|s| {
-            s.spacing.item_spacing = vec2(10., 8.);
-            s.spacing.button_padding = vec2(12., 7.);
+            s.spacing.item_spacing = vec2(8., 8.);
+            s.spacing.button_padding = vec2(12., 6.);
             s.visuals.override_text_color = Some(INK);
             s.visuals.interact_cursor = Some(CursorIcon::PointingHand);
             s.interaction.selectable_labels = false;
@@ -359,12 +363,14 @@ impl App {
             s.text_styles
                 .insert(TextStyle::Monospace, FontId::monospace(13.));
             s.visuals.selection.bg_fill = Color32::from_rgb(159, 220, 201);
-            for t in [TextStyle::Body, TextStyle::Button] {
-                s.text_styles.insert(t, FontId::proportional(15.));
-            }
+            s.text_styles
+                .insert(TextStyle::Body, FontId::proportional(15.));
+            s.text_styles
+                .insert(TextStyle::Button, FontId::proportional(14.));
         });
         let (jobs, events) = crate::worker(ctx.clone(), settings.clone());
         let mut app = Self {
+            logo: ctx.load_texture("qwen-logo", logo, TextureOptions::LINEAR),
             console: Console::default(),
             page: Page::Chat,
             jobs,
@@ -377,7 +383,7 @@ impl App {
             sessions: Sessions::load()?,
             view_id: 0,
             rename: None,
-            deleting: false,
+            deleting: None,
             save_at: None,
             save_error: None,
             away_from_end: false,
@@ -489,7 +495,7 @@ impl App {
     }
     fn session_changed(&mut self) {
         self.rename = None;
-        self.deleting = false;
+        self.deleting = None;
         self.view_id += 1;
         self.focus = true;
         self.jump_to_end = true;
@@ -500,90 +506,174 @@ impl App {
         ui.set_width(ui.available_width());
         let idle = self.pending.is_none() && self.busy.is_none();
         ui.add_enabled_ui(idle, |ui| {
-            if action(
+            if primary_sized(
                 ui,
                 true,
-                Button::new(RichText::new("＋  新建会话").color(GREEN))
-                    .fill(MINT)
-                    .min_size(vec2(ui.available_width(), 38.)),
+                "\u{e710}   新建会话",
+                vec2(ui.available_width(), ROW_HEIGHT),
             )
             .clicked()
             {
                 self.sessions.create();
                 self.session_changed();
             }
-            ui.add_space(6.);
-            ui.label(RichText::new("历史会话").small().color(GRAY));
+            ui.add_space(12.);
+            ui.horizontal(|ui| {
+                ui.add_space(4.);
+                ui.label(RichText::new("历史会话").small().color(GRAY));
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new(self.sessions.items.len().to_string())
+                            .small()
+                            .color(GRAY),
+                    );
+                });
+            });
+            ui.spacing_mut().item_spacing.y = 4.;
             let mut selected = None;
-            let height = (ui.available_height() - 110.).max(60.);
+            let mut remove = None;
+            let mut renamed = None;
             ScrollArea::vertical()
                 .id_salt("sessions")
                 .auto_shrink([false, false])
-                .max_height(height)
                 .show(ui, |ui| {
                     for (i, session) in self.sessions.items.iter().enumerate() {
                         let active = self.sessions.active == i;
-                        let label =
-                            RichText::new(session.name()).color(if active { GREEN } else { INK });
-                        let button = Button::new(label)
-                            .truncate()
-                            .min_size(vec2(ui.available_width(), 36.))
-                            .fill(if active { Color32::WHITE } else { PAPER });
-                        if ui.add(button).on_hover_text(session.name()).clicked() {
-                            selected = Some(i);
-                        }
+                        ui.push_id(i, |ui| {
+                            let row = Rect::from_min_size(
+                                ui.next_widget_position(),
+                                vec2(ui.available_width(), ROW_HEIGHT),
+                            );
+                            let hovered = ui.rect_contains_pointer(row);
+                            let tint = if active { GREEN } else { GRAY };
+                            ui.painter().rect_filled(
+                                row,
+                                10.,
+                                if active {
+                                    MINT
+                                } else if hovered {
+                                    HOVER
+                                } else {
+                                    PAPER
+                                },
+                            );
+                            ui.horizontal(|ui| {
+                                ui.set_height(ROW_HEIGHT);
+                                ui.spacing_mut().item_spacing.x = 0.;
+                                let (rect, response) = ui.allocate_exact_size(
+                                    vec2(ui.available_width() - 34., ROW_HEIGHT),
+                                    Sense::click(),
+                                );
+                                ui.painter().text(
+                                    rect.left_center() + vec2(18., 0.),
+                                    Align2::CENTER_CENTER,
+                                    if session.draft.is_empty() {
+                                        "\u{e8bd}"
+                                    } else {
+                                        "\u{e70f}"
+                                    },
+                                    FontId::proportional(15.),
+                                    tint,
+                                );
+                                let mut job = text::LayoutJob::simple_singleline(
+                                    session.name().to_owned(),
+                                    FontId::proportional(14.),
+                                    if active { GREEN } else { INK },
+                                );
+                                job.wrap =
+                                    text::TextWrapping::truncate_at_width(rect.width() - 34.);
+                                let galley = ui.painter().layout_job(job);
+                                ui.painter().galley(
+                                    rect.left_center() + vec2(33., -galley.size().y / 2.),
+                                    galley,
+                                    INK,
+                                );
+                                if response
+                                    .on_hover_cursor(CursorIcon::PointingHand)
+                                    .on_hover_text(session.name())
+                                    .clicked()
+                                {
+                                    selected = Some(i);
+                                }
+                                ui.scope(|ui| {
+                                    ui.spacing_mut().button_padding.x = 8.;
+                                    ui.menu_button(RichText::new("\u{e712}").color(tint), |ui| {
+                                        ui.spacing_mut().item_spacing = vec2(8., 5.);
+                                        ui.set_min_width(108.);
+                                        if ui.button("重命名").clicked() {
+                                            self.deleting = None;
+                                            self.rename = Some((i, session.name().into()));
+                                            ui.close_menu();
+                                        }
+                                        if ui.button(RichText::new("删除").color(RED)).clicked() {
+                                            self.rename = None;
+                                            self.deleting = Some(i);
+                                            ui.close_menu();
+                                        }
+                                    })
+                                    .response
+                                    .on_hover_text("会话操作");
+                                });
+                            });
+                            if self.deleting == Some(i) {
+                                ui.colored_label(RED, "永久删除此会话？");
+                                ui.horizontal(|ui| {
+                                    if ui.button("取消").clicked() {
+                                        self.deleting = None;
+                                    }
+                                    if ui.button(RichText::new("确认删除").color(RED)).clicked()
+                                    {
+                                        remove = Some(i);
+                                    }
+                                });
+                            } else if let Some((index, title)) = &mut self.rename
+                                && *index == i
+                            {
+                                let input = ui.add(
+                                    TextEdit::singleline(title)
+                                        .char_limit(56)
+                                        .desired_width(f32::INFINITY),
+                                );
+                                let enter =
+                                    input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                                let name = title.trim().to_owned();
+                                ui.horizontal(|ui| {
+                                    if ui.button("取消").clicked() {
+                                        self.rename = None;
+                                    }
+                                    if !name.is_empty() && (ui.button("保存").clicked() || enter)
+                                    {
+                                        renamed = Some((i, name));
+                                    }
+                                });
+                            }
+                        });
                     }
                 });
             if let Some(index) = selected {
                 self.sessions.active = index;
                 self.session_changed();
             }
-            ui.separator();
-            if self.deleting {
-                ui.colored_label(RED, "永久删除当前会话？");
-                ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() {
-                        self.deleting = false;
-                    }
-                    if ui.button(RichText::new("删除").color(RED)).clicked() {
-                        self.sessions.delete(self.sessions.active);
-                        self.session_changed();
-                    }
-                });
-            } else if let Some(title) = &mut self.rename {
-                let input = ui.add(
-                    TextEdit::singleline(title)
-                        .char_limit(56)
-                        .desired_width(f32::INFINITY),
-                );
-                let enter = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let name = title.trim().to_owned();
-                ui.horizontal(|ui| {
-                    if ui.button("取消").clicked() {
-                        self.rename = None;
-                    }
-                    if !name.is_empty() && (ui.button("保存").clicked() || enter) {
-                        self.sessions.current_mut().title = name;
-                        self.rename = None;
-                        self.save_at = Some(Instant::now());
-                    }
-                });
-            } else {
-                ui.horizontal(|ui| {
-                    if ui.button("重命名").clicked() {
-                        self.rename = Some(self.sessions.current().name().into());
-                    }
-                    if ui.button(RichText::new("删除").color(RED)).clicked() {
-                        self.deleting = true;
-                    }
-                });
+            if let Some((index, name)) = renamed {
+                self.sessions.items[index].title = name;
+                self.rename = None;
+                self.save_at = Some(Instant::now());
+            }
+            if let Some(index) = remove {
+                let active = index == self.sessions.active;
+                self.sessions.delete(index);
+                self.deleting = None;
+                self.save_at = Some(Instant::now());
+                if active {
+                    self.session_changed();
+                }
             }
         });
     }
     fn settings_page(&mut self, ui: &mut Ui) {
         let idle = self.busy.is_none() && self.pending.is_none();
         ui.set_width(ui.available_width());
-        ui.label(RichText::new("模型与联网设置").size(21.).strong());
+        ui.label(heading("模型与联网设置"));
         ui.add_space(4.);
         ui.add_enabled_ui(idle && !self.confirming_restart, |ui| {
             ui.spacing_mut().button_padding.y = 3.;
@@ -716,16 +806,16 @@ impl App {
     }
     fn composer(&mut self, ui: &mut Ui) {
         let idle = self.busy.is_none() && self.pending.is_none();
-        let hint = "输入消息，或描述你想完成的操作…";
+        let hint = "输入消息，或描述要完成的任务…";
         let mut send = false;
         let mut focused = false;
         let composer = Frame::new()
             .fill(Color32::WHITE)
             .shadow(epaint::Shadow {
-                offset: [0, 3],
-                blur: 16,
+                offset: [0, 4],
+                blur: 22,
                 spread: 0,
-                color: Color32::from_black_alpha(13),
+                color: Color32::from_rgba_unmultiplied(22, 58, 55, 18),
             })
             .stroke(Stroke::new(1., Color32::from_rgb(207, 217, 220)))
             .corner_radius(18)
@@ -767,19 +857,21 @@ impl App {
                         }
                     });
                 ui.horizontal(|ui| {
-                    ui.set_height(34.);
+                    ui.set_height(NAV_HEIGHT);
                     if let Some(status) = self.busy {
                         ui.spinner();
                         ui.label(RichText::new(status).small().color(GRAY));
                     } else if self.pending.is_some() {
                         ui.colored_label(RED, "请核对上方命令");
                     } else {
-                        ui.label(
-                            RichText::new("Qwen3 8B  ·  llama.cpp")
-                                .size(14.)
-                                .color(GRAY),
-                        )
-                        .on_hover_text(TOOL_HINT);
+                        Frame::new()
+                            .fill(PAPER)
+                            .corner_radius(8)
+                            .inner_margin(Margin::symmetric(10, 5))
+                            .show(ui, |ui| {
+                                ui.label(RichText::new("\u{e950}   Qwen3 8B").size(14.).color(INK))
+                                    .on_hover_text("llama.cpp  ·  本地模型");
+                            });
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         send |= primary(
@@ -833,17 +925,17 @@ impl App {
         if self.sessions.current().messages.is_empty() {
             let compact = ui.available_height() < 380.;
             ui.add_space(
-                ((ui.available_height() - if compact { 190. } else { 252. }) * 0.43).max(0.),
+                ((ui.available_height() - if compact { 198. } else { 278. }) * 0.47).max(0.),
             );
             ui.vertical_centered(|ui| {
                 if !compact {
-                    mark(ui, 54.);
+                    mark(ui, &self.logo, 60.);
                     ui.add_space(6.);
                 }
                 ui.label(
                     RichText::new("今天想做什么？")
-                        .size(if compact { 23. } else { 27. })
-                        .strong(),
+                        .size(if compact { 22. } else { 25. })
+                        .family(markdown::bold_family()),
                 );
                 ui.label(RichText::new(TOOL_HINT).size(14.).color(GRAY))
                     .on_hover_text(if self.saved.proxy.is_empty() {
@@ -851,25 +943,32 @@ impl App {
                     } else {
                         format!("搜索代理：{}", self.saved.proxy)
                     });
-                ui.add_space(if compact { 8. } else { 20. });
+                ui.add_space(if compact { 8. } else { 16. });
+                ui.spacing_mut().item_spacing.x = 12.;
                 let examples = [
-                    ("列出桌面文件", "\u{e756}", Color32::from_rgb(56, 105, 186)),
                     (
-                        "搜索 Windows 怎么安装 PowerShell 7？",
+                        "本机操作",
+                        "列出桌面文件",
+                        "\u{e756}",
+                        Color32::from_rgb(56, 105, 186),
+                    ),
+                    (
+                        "联网搜索",
+                        "查找 PowerShell 7 安装指南",
                         "\u{e774}",
                         Color32::from_rgb(124, 85, 184),
                     ),
-                    ("如何整理下载目录？", "\u{e8bd}", GREEN),
+                    ("日常问答", "如何整理下载目录？", "\u{e8bd}", GREEN),
                 ];
-                let width = ui.available_width().min(680.);
+                let width = ui.available_width().min(704.);
                 ui.allocate_ui_with_layout(
-                    vec2(width, 98.),
+                    vec2(width, 100.),
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         let card_width = (width - 2. * ui.spacing().item_spacing.x) / 3.;
-                        for (example, glyph, tint) in examples {
+                        for (title, example, glyph, tint) in examples {
                             let (rect, response) =
-                                ui.allocate_exact_size(vec2(card_width, 98.), Sense::click());
+                                ui.allocate_exact_size(vec2(card_width, 100.), Sense::click());
                             let emphasized = response.hovered() || response.has_focus();
                             let progress =
                                 ui.ctx()
@@ -885,22 +984,36 @@ impl App {
                             let p = ui.painter();
                             p.rect(
                                 rect,
-                                13.,
+                                14.,
                                 if response.is_pointer_button_down_on() {
                                     PRESSED
                                 } else if emphasized {
-                                    PAPER
+                                    Color32::WHITE.lerp_to_gamma(tint, 0.08)
                                 } else {
-                                    Color32::WHITE
+                                    Color32::WHITE.lerp_to_gamma(tint, 0.035)
                                 },
-                                Stroke::new(1., if emphasized { tint } else { LINE }),
+                                Stroke::new(
+                                    1.,
+                                    if emphasized {
+                                        tint
+                                    } else {
+                                        Color32::WHITE.lerp_to_gamma(tint, 0.16)
+                                    },
+                                ),
                                 StrokeKind::Inside,
                             );
-                            let icon = rect.min + vec2(28., 27.);
+                            let icon = rect.min + vec2(28., 28.);
                             p.rect_filled(
-                                Rect::from_center_size(icon, Vec2::splat(30.)),
-                                9.,
-                                tint.gamma_multiply(0.1),
+                                Rect::from_center_size(icon, Vec2::splat(28.)),
+                                8.,
+                                Color32::WHITE.lerp_to_gamma(tint, 0.12),
+                            );
+                            p.text(
+                                rect.min + vec2(50., 28.),
+                                Align2::LEFT_CENTER,
+                                title,
+                                FontId::new(14., markdown::bold_family()),
+                                tint,
                             );
                             p.text(
                                 icon,
@@ -910,7 +1023,7 @@ impl App {
                                 tint,
                             );
                             p.text(
-                                rect.right_top() + vec2(-21., 24.),
+                                rect.right_top() + vec2(-21., 28.),
                                 Align2::CENTER_CENTER,
                                 "\u{e74a}",
                                 FontId::proportional(13.),
@@ -919,10 +1032,10 @@ impl App {
                             let text = p.layout(
                                 example.into(),
                                 FontId::proportional(14.),
-                                INK,
-                                card_width - 26.,
+                                GRAY,
+                                card_width - 28.,
                             );
-                            p.galley(rect.min + vec2(13., 51.), text, INK);
+                            p.galley(rect.min + vec2(14., 52.), text, GRAY);
                             if response
                                 .on_hover_cursor(CursorIcon::PointingHand)
                                 .on_hover_text("填入输入框，不会自动发送")
@@ -939,7 +1052,7 @@ impl App {
         }
         let jump = std::mem::take(&mut self.jump_to_end);
         for (index, m) in self.sessions.current().messages.iter().enumerate() {
-            ui.push_id(index, |ui| m.show(ui));
+            ui.push_id(index, |ui| m.show(ui, &self.logo));
         }
         if self.pending.is_some() {
             Frame::new()
@@ -1002,7 +1115,11 @@ fn settings_card(ui: &mut Ui, title: &str, hint: &str, fields: impl FnOnce(&mut 
         .corner_radius(12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).strong());
+            ui.label(
+                RichText::new(title)
+                    .family(markdown::bold_family())
+                    .size(15.),
+            );
             ui.label(RichText::new(hint).small().color(GRAY));
             fields(ui);
         });
@@ -1015,6 +1132,9 @@ fn setting_slider(ui: &mut Ui, name: &str, slider: Slider<'_>) {
     });
 }
 fn primary(ui: &mut Ui, enabled: bool, text: &str) -> Response {
+    primary_sized(ui, enabled, text, vec2(88., NAV_HEIGHT))
+}
+fn primary_sized(ui: &mut Ui, enabled: bool, text: &str, size: Vec2) -> Response {
     ui.scope(|ui| {
         let widgets = &mut ui.visuals_mut().widgets;
         widgets.inactive.weak_bg_fill = GREEN;
@@ -1024,7 +1144,7 @@ fn primary(ui: &mut Ui, enabled: bool, text: &str) -> Response {
             ui,
             enabled,
             Button::new(RichText::new(text).color(Color32::WHITE))
-                .min_size(vec2(86., 34.))
+                .min_size(size)
                 .corner_radius(10),
         )
     })
@@ -1066,10 +1186,28 @@ impl eframe::App for App {
             .frame(
                 Frame::new()
                     .fill(Color32::WHITE)
-                    .inner_margin(Margin::symmetric(22, 8)),
+                    .inner_margin(Margin::symmetric(18, 10)),
             )
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
+                    let wide = ctx.screen_rect().width() >= 900.;
+                    if wide {
+                        ui.allocate_ui_with_layout(
+                            vec2(204., NAV_HEIGHT),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                mark(ui, &self.logo, 34.);
+                                ui.label(
+                                    RichText::new("Qwen 轻助手")
+                                        .family(markdown::bold_family())
+                                        .size(17.),
+                                );
+                            },
+                        );
+                        ui.add_space(
+                            (ui.max_rect().left() + 228. - ui.next_widget_position().x).max(0.),
+                        );
+                    }
                     for (page, title) in [
                         (Page::Chat, "\u{e945}   智能助手"),
                         (Page::Console, "\u{e756}   运行控制台"),
@@ -1078,17 +1216,19 @@ impl eframe::App for App {
                         let active = self.page == page;
                         let label =
                             RichText::new(title)
-                                .size(15.)
+                                .size(14.)
                                 .color(if active { GREEN } else { GRAY });
-                        let tab = quiet(ui, true, label, vec2(80., 38.));
-                        if active {
-                            let center = tab.rect.center_bottom() + vec2(0., 6.);
-                            ui.painter().rect_filled(
-                                Rect::from_center_size(center, vec2(tab.rect.width() - 22., 3.)),
-                                2.,
-                                GREEN,
-                            );
-                        }
+                        let tab = ui
+                            .scope(|ui| {
+                                ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                                    if active { MINT } else { Color32::TRANSPARENT };
+                                ui.add(
+                                    Button::new(label)
+                                        .min_size(vec2(80., NAV_HEIGHT))
+                                        .corner_radius(10),
+                                )
+                            })
+                            .inner;
                         if tab.clicked() {
                             self.page = page;
                             self.confirming_restart = false;
@@ -1107,7 +1247,7 @@ impl eframe::App for App {
                                 ui,
                                 self.busy.is_none() && self.pending.is_none(),
                                 RichText::new(if self.online {
-                                    "● 在线  \u{e72c}"
+                                    "●  在线  \u{e72c}"
                                 } else {
                                     "○ 未连接  \u{e72c}"
                                 })
@@ -1170,7 +1310,7 @@ impl eframe::App for App {
             .exact_width(if ctx.screen_rect().width() < 900. {
                 184.
             } else {
-                220.
+                228.
             })
             .frame(
                 Frame::new()
@@ -1178,7 +1318,12 @@ impl eframe::App for App {
                     .inner_margin(Margin::symmetric(12, 16)),
             )
             .show(ctx, |ui| self.session_panel(ui));
-        let inset = ((ctx.available_rect().width() - 840.) / 2.).max(20.);
+        let inset =
+            ((ctx.available_rect().width() - 812.) / 2.).max(if ctx.screen_rect().width() < 900. {
+                20.
+            } else {
+                32.
+            });
         TopBottomPanel::bottom("compose")
             .show_separator_line(false)
             .frame(

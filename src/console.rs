@@ -104,7 +104,7 @@ impl Console {
         }
         use crate::ui::{GRAY, GREEN, action, field_outline, quiet};
         ui.horizontal(|ui| {
-            ui.label(RichText::new("llama-server").size(20.).strong());
+            ui.label(crate::ui::heading("llama-server"));
             ui.label(RichText::new("最近 64 KiB").small().color(GRAY));
             if let Some(rate) = generation_rate(&self.text) {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -116,8 +116,8 @@ impl Console {
         ui.horizontal(|ui| {
             let width = ui.available_width() - 204.;
             let search = Frame::new()
-                .fill(Color32::from_rgb(245, 247, 250))
-                .corner_radius(9)
+                .fill(crate::ui::PAPER)
+                .corner_radius(10)
                 .inner_margin(Margin::symmetric(10, 7))
                 .show(ui, |ui| {
                     ui.label(RichText::new("\u{e721}").color(GRAY));

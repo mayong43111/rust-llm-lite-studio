@@ -83,6 +83,10 @@ fn run() -> Result<()> {
         image::ImageFormat::Ico,
     )?
     .into_rgba8();
+    let logo = egui::ColorImage::from_rgba_unmultiplied(
+        [icon.width() as usize, icon.height() as usize],
+        icon.as_raw(),
+    );
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_icon(egui::IconData {
@@ -98,7 +102,7 @@ fn run() -> Result<()> {
     eframe::run_native(
         TITLE,
         options,
-        Box::new(|cc| Ok(Box::new(ui::App::new(&cc.egui_ctx, settings)?))),
+        Box::new(|cc| Ok(Box::new(ui::App::new(&cc.egui_ctx, settings, logo)?))),
     )
     .map_err(|e| anyhow::anyhow!("启动界面失败：{e}"))
 }
