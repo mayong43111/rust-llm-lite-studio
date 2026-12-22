@@ -14,6 +14,7 @@ export type DownloadTask = { id: string; plan: { id: string; files: ModelFile[] 
 export type RemovalPreview = { description: string; hideOnly: boolean }
 export type AgentEvent =
   | { type: 'delta'; text: string }
+  | { type: 'usage'; tokens: number | null; speed: number | null }
   | { type: 'approval'; id: string; kind: 'command' | 'search'; details: string }
   | { type: 'toolResult'; id: string; result: string; approved: boolean; success: boolean }
 
@@ -27,12 +28,6 @@ export function connectLocal(port: number): Promise<Connection> {
   return invoke('connect_local', { port })
 }
 export const currentConnection = (): Promise<Connection | null> => invoke('current_connection')
-
-export function chat(requestId: string, messages: ChatInput[], options: InferenceOptions, onDelta: (text: string) => void): Promise<'completed' | 'cancelled'> {
-  const channel = new Channel<string>()
-  channel.onmessage = onDelta
-  return invoke('chat', { requestId, messages, options, onDelta: channel })
-}
 
 export function agentChat(requestId: string, messages: ChatInput[], options: InferenceOptions, search: { provider: string; customUrl: string; proxy: string }, onEvent: (event: AgentEvent) => void): Promise<'completed' | 'cancelled'> {
   const channel = new Channel<AgentEvent>()

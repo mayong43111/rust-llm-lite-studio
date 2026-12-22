@@ -4,7 +4,7 @@ import remarkGfm from 'remark-gfm'
 import {
   ArrowUp,
   BookOpen,
-  Bot,
+  ShieldCheck,
   Boxes,
   ChevronDown,
   Compass,
@@ -29,7 +29,7 @@ import { ConsolePage } from './pages/ConsolePage'
 import { ModelsPage } from './pages/ModelsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import type { SettingsSection } from './pages/SettingsPage'
-import { agentChat, chat, connectLocal, currentConnection, defaultEngine, desktopAvailable, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
+import { agentChat, connectLocal, currentConnection, defaultEngine, desktopAvailable, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
 import type { ChatInput, Connection, LocalModel } from './backend'
 import { defaultSettings, loadSettings, searchOptions, SETTINGS_KEY, validateSettings } from './settings'
 import type { AppSettings } from './settings'
@@ -55,6 +55,10 @@ type ChatMessage = {
   error?: string
   attachments?: Attachment[]
   steps?: AgentStep[]
+  completedAt?: number
+  elapsedMs?: number
+  tokens?: number | null
+  speed?: number | null
 }
 
 type AgentStep = { id: string; kind: 'command' | 'search'; details: string; status: 'pending' | 'running' | 'completed' | 'failed' | 'rejected' | 'interrupted'; result?: string; error?: string }
@@ -85,6 +89,10 @@ function validMessage(message: unknown): message is ChatMessage {
     'content' in message && typeof message.content === 'string' &&
     'status' in message && ['complete', 'streaming', 'error', 'stopped'].includes(String(message.status)) &&
     (!('error' in message) || typeof message.error === 'string') &&
+    (!('completedAt' in message) || typeof message.completedAt === 'number') &&
+    (!('elapsedMs' in message) || typeof message.elapsedMs === 'number') &&
+    (!('tokens' in message) || message.tokens === null || typeof message.tokens === 'number') &&
+    (!('speed' in message) || message.speed === null || typeof message.speed === 'number') &&
     (!('attachments' in message) || (Array.isArray(message.attachments) && message.attachments.every(validAttachment))) &&
     (!('steps' in message) || (Array.isArray(message.steps) && message.steps.every((step: unknown) =>
       typeof step === 'object' && step !== null && 'id' in step && typeof step.id === 'string' &&
@@ -174,7 +182,8 @@ function App() {
   const [images, setImages] = useState<Record<string, string>>({})
   const [addingImage, setAddingImage] = useState(false)
   const [generation, setGeneration] = useState<Generation | null>(null)
-  const [agentEnabled, setAgentEnabled] = useState(false)
+  const [allowAll, setAllowAll] = useState(false)
+  const allowedDraft = useRef<string | null>(null)
   const [approvalBusy, setApprovalBusy] = useState<string | null>(null)
   const [stopping, setStopping] = useState(false)
   const draftsRef = useRef(drafts)
@@ -248,7 +257,14 @@ function App() {
     if (element && followMessages.current) element.scrollTop = element.scrollHeight
   }, [activeId, active?.messages])
 
+  function setApprovalMode(allow: boolean) {
+    if (allow && !window.confirm('允许当前会话自动运行所有 PowerShell 命令和网页搜索？命令拥有当前用户权限，无沙箱，可修改或删除文件、联网发送数据。切换会话或重启后恢复手动审批。')) return
+    allowedDraft.current = allow ? activeIdRef.current : null
+    setAllowAll(allow)
+  }
+
   function saveDrafts(nextDrafts: Draft[], nextActiveId: string) {
+    if (nextActiveId !== activeIdRef.current) setApprovalMode(false)
     draftsRef.current = nextDrafts
     activeIdRef.current = nextActiveId
     setDrafts(nextDrafts)
@@ -398,15 +414,20 @@ function App() {
       const options = {
         temperature: Number(settings.temperature), topP: Number(settings.topP), maxTokens: Number(settings.maxTokens),
       }
-      const onText = (text: string) => updateAnswer((message) => ({ ...message, content: message.content + text }))
-      const outcome = agentEnabled
-        ? await agentChat(request.id, payload, options, searchOptions(settings), (event) => {
-          if (event.type === 'delta') onText(event.text)
-          else if (event.type === 'approval') updateAnswer((message) => ({ ...message, steps: [...(message.steps ?? []), { id: event.id, kind: event.kind, details: event.details, status: 'pending' }] }))
-          else updateAnswer((message) => ({ ...message, steps: (message.steps ?? []).map((step) => step.id === event.id ? { ...step, status: event.approved ? event.success ? 'completed' : 'failed' : 'rejected', result: event.result } : step) }))
-        })
-        : await chat(request.id, payload, options, onText)
-      updateAnswer((message) => ({ ...message, status: outcome === 'completed' ? 'complete' : 'stopped' }))
+      const started = performance.now()
+      const outcome = await agentChat(request.id, payload, options, searchOptions(settings), (event) => {
+        if (event.type === 'delta') updateAnswer((message) => ({ ...message, content: message.content + event.text }))
+        else if (event.type === 'usage') updateAnswer((message) => ({ ...message, tokens: event.tokens, speed: event.speed }))
+        else if (event.type === 'approval') {
+          if (generationRef.current?.id !== request.id) return
+          const step: AgentStep = { id: event.id, kind: event.kind, details: event.details, status: 'pending' }
+          updateAnswer((message) => ({ ...message, steps: [...(message.steps ?? []), step] }))
+          if (allowedDraft.current === draft.id) void decideApproval(step, true)
+        } else updateAnswer((message) => ({ ...message, steps: (message.steps ?? []).map((step) => step.id === event.id ? { ...step, status: event.approved ? event.success ? 'completed' : 'failed' : 'rejected', result: event.result } : step) }))
+      })
+      const elapsedMs = performance.now() - started
+      const completedAt = Date.now()
+      updateAnswer((message) => outcome === 'completed' ? { ...message, status: 'complete', completedAt, elapsedMs } : { ...message, status: 'stopped' })
     } catch (error) {
       if (inserted) updateAnswer((message) => ({ ...message, status: 'error', error: String(error) }))
       else setChatError(String(error))
@@ -639,6 +660,12 @@ function App() {
                   {step.status === 'pending' && <div className="agent-actions"><button className="secondary-button" disabled={!!approvalBusy} onClick={() => void decideApproval(step, false)}>拒绝</button><button className="primary-button" disabled={!!approvalBusy} onClick={() => void decideApproval(step, true)}>允许一次</button></div>}
                 </section>)}</div>}
                 {message.status === 'stopped' && <div className="message-notice">已停止</div>}
+                {message.completedAt !== undefined && message.elapsedMs !== undefined && <div className="message-notice reply-stats">
+                  <time title={new Date(message.completedAt).toLocaleString()}>{new Date(message.completedAt).toLocaleTimeString('zh-CN', { hour12: false })}</time>
+                  <span>耗时 {(message.elapsedMs / 1000).toFixed(1)} 秒</span>
+                  <span>输出 {message.tokens ?? '—'} tokens</span>
+                  <span>{message.speed?.toFixed(1) ?? '—'} token/s</span>
+                </div>}
                 {message.status === 'error' && <div className="message-error" role="alert">{message.error}</div>}
               </article>)}
             </div>
@@ -698,7 +725,7 @@ function App() {
                     </div>
                   </details>
                   <span className="composer-divider" aria-hidden="true" />
-                  <button className={`composer-tool agent-toggle ${agentEnabled ? 'active' : ''}`} disabled={!!generation} aria-label="Agent 模式" aria-pressed={agentEnabled} title="Agent 模式：工具使用前逐次审批" onClick={() => setAgentEnabled(!agentEnabled)}><Bot size={16} /><span>Agent</span></button>
+                  <button className={`composer-tool approval-toggle ${allowAll ? 'active' : ''}`} disabled={!!generation && !allowAll} aria-pressed={allowAll} title={allowAll ? '仅当前会话全部允许，点击恢复手动审批' : '命令和搜索逐次审批，点击切换为全部允许'} onClick={() => setApprovalMode(!allowAll)}><ShieldCheck size={16} /><span>{allowAll ? '全部允许' : '手动审批'}</span></button>
                   <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void attach(files.map((file) => ({ blob: file, name: file.name }))) }} />
                   <button className="composer-tool" disabled={addingImage} aria-label="添加图片" title="添加图片" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
                   <button className="composer-tool" disabled={addingImage} aria-label="截图" title="选择屏幕或窗口并截图" onClick={() => void screenshot()}><Scan size={16} /></button>

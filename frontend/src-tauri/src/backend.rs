@@ -291,17 +291,7 @@ impl Drop for RequestGuard<'_> {
     }
 }
 
-#[tauri::command]
-pub async fn chat(
-    request_id: String,
-    messages: Vec<Message>,
-    on_delta: Channel<String>,
-    options: InferenceOptions,
-    backend: State<'_, Backend>,
-) -> Result<&'static str, String> {
-    run_chat(request_id, messages, on_delta, options, &backend).await
-}
-
+#[cfg(test)]
 pub(crate) async fn run_chat(
     request_id: String,
     messages: Vec<Message>,
@@ -309,37 +299,22 @@ pub(crate) async fn run_chat(
     options: InferenceOptions,
     backend: &Backend,
 ) -> Result<&'static str, String> {
-    validate_messages(&messages)?;
-    options.validate()?;
-    if request_id.is_empty() || request_id.len() > 128 {
-        return Err("请求标识无效。".into());
-    }
-    let (service, mut cancelled) = {
-        let mut state = backend.inner.lock().map_err(|_| "后台状态不可用。")?;
-        let service = state.connection.clone().ok_or("请先连接本地模型服务。")?;
-        if state.active.is_some() || state.transitioning {
-            return Err("已有回复正在生成。".into());
+    let channel = Channel::new(move |message| {
+        if let tauri::ipc::InvokeResponseBody::Json(data) = message {
+            let event: serde_json::Value = serde_json::from_str(&data).unwrap();
+            match event["type"].as_str() {
+                Some("delta") => on_delta.send(event["text"].as_str().unwrap().to_owned())?,
+                Some("usage") => {}
+                _ => panic!("Unexpected tool request in chat test: {event}"),
+            }
         }
-        let (cancel, receiver) = oneshot::channel();
-        state.active = Some(ActiveRequest {
-            id: request_id.clone(),
-            cancel: Some(cancel),
-            approval: None,
-        });
-        (service, receiver)
-    };
-    let _guard = RequestGuard {
-        backend,
-        id: &request_id,
-    };
-    tokio::select! {
-        biased;
-        _ = &mut cancelled => Ok("cancelled"),
-        result = stream_reply(&service, &messages, &on_delta, &options) => {
-            result?;
-            Ok("completed")
-        }
-    }
+        Ok(())
+    });
+    let search = serde_json::from_value(serde_json::json!({
+        "provider": "Bing", "customUrl": "", "proxy": ""
+    }))
+    .unwrap();
+    agent::run_agent(request_id, messages, options, search, channel, backend).await
 }
 
 #[tauri::command]
@@ -377,155 +352,9 @@ async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<V
     Ok(body)
 }
 
-async fn stream_reply(
-    service: &LocalService,
-    messages: &[Message],
-    on_delta: &Channel<String>,
-    options: &InferenceOptions,
-) -> Result<(), String> {
-    let client = client()?;
-    let current = inspect_service(&client, service.port).await?;
-    if current.model_path != service.model_path {
-        return Err("本地服务的模型已变化，请重新连接后再发送。".into());
-    }
-    if messages.iter().any(|message| !message.images.is_empty()) && !current.vision {
-        return Err("当前模型服务不支持图片，请启动图文模型并配置匹配的视觉组件。".into());
-    }
-    let mut payload = vec![serde_json::json!({
-        "role": "system",
-        "content": "你是 Lite 助手，运行在用户本机的 Windows 上，不是云端服务。当前是普通对话，没有命令执行或网页搜索工具。用户要求实际执行命令或搜索网页时，提示在输入框开启 Agent 模式后重新发送，工具需要逐次审批。不要声称已执行。"
-    })];
-    payload.extend(messages
-        .iter()
-        .map(|message| {
-            if message.images.is_empty() {
-                serde_json::json!({ "role": message.role, "content": message.content })
-            } else {
-                let mut content =
-                    vec![serde_json::json!({ "type": "text", "text": message.content })];
-                content.extend(message.images.iter().map(|image| {
-                    serde_json::json!({
-                        "type": "image_url", "image_url": { "url": image }
-                    })
-                }));
-                serde_json::json!({ "role": message.role, "content": content })
-            }
-        }));
-    let response = client
-        .post(format!(
-            "http://127.0.0.1:{}/v1/chat/completions",
-            service.port
-        ))
-        .json(&serde_json::json!({
-            "messages": payload,
-            "stream": true,
-            "chat_template_kwargs": { "enable_thinking": false },
-            "temperature": options.temperature,
-            "top_p": options.top_p,
-            "max_tokens": options.max_tokens
-        }))
-        .send()
-        .await
-        .map_err(|error| format!("请求本地模型失败：{error}"))?;
-    if !response.status().is_success() {
-        let status = response.status();
-        let details = read_bounded(response, 16 * 1024).await?;
-        return Err(format!(
-            "本地模型返回 {status}：{}",
-            String::from_utf8_lossy(&details)
-                .chars()
-                .take(500)
-                .collect::<String>()
-        ));
-    }
-    let mut stream = response.bytes_stream();
-    let mut decoder = StreamDecoder::default();
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|error| format!("读取模型回复失败：{error}"))?;
-        decoder.push(&chunk, |text| {
-            on_delta
-                .send(text.to_owned())
-                .map_err(|error| format!("无法显示模型回复：{error}"))
-        })?;
-        if decoder.done {
-            break;
-        }
-    }
-    decoder.finish()
-}
-
-#[derive(Default)]
-struct StreamDecoder {
-    pending: Vec<u8>,
-    done: bool,
-    has_text: bool,
-    text_bytes: usize,
-}
-
-impl StreamDecoder {
-    fn push(
-        &mut self,
-        bytes: &[u8],
-        mut emit: impl FnMut(&str) -> Result<(), String>,
-    ) -> Result<(), String> {
-        self.pending.extend_from_slice(bytes);
-        while let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
-            if end > 1024 * 1024 {
-                return Err("模型回复数据过大。".into());
-            }
-            let line: Vec<u8> = self.pending.drain(..=end).collect();
-            let line =
-                std::str::from_utf8(&line).map_err(|error| format!("模型回复编码无效：{error}"))?;
-            let Some(data) = line.trim_end().strip_prefix("data:") else {
-                continue;
-            };
-            let data = data.trim_start();
-            if data == "[DONE]" {
-                self.done = true;
-                break;
-            }
-            let value: serde_json::Value =
-                serde_json::from_str(data).map_err(|error| format!("模型回复格式无效：{error}"))?;
-            if let Some(error) = value.get("error") {
-                return Err(format!("模型错误：{error}"));
-            }
-            let choice = &value["choices"][0];
-            if let Some(text) = choice["delta"]["content"]
-                .as_str()
-                .filter(|text| !text.is_empty())
-            {
-                self.text_bytes = self.text_bytes.saturating_add(text.len());
-                if self.text_bytes > 1024 * 1024 {
-                    return Err("模型回复内容过长。".into());
-                }
-                emit(text)?;
-                self.has_text = true;
-            }
-            match choice["finish_reason"].as_str() {
-                Some("stop") | None => {}
-                Some("length") => return Err("回复达到长度上限，内容可能不完整。".into()),
-                Some(reason) => return Err(format!("模型回复异常终止：{reason}")),
-            }
-        }
-        if self.pending.len() > 1024 * 1024 {
-            return Err("模型回复数据过大。".into());
-        }
-        Ok(())
-    }
-
-    fn finish(&self) -> Result<(), String> {
-        if !self.done {
-            Err("模型回复提前中断。".into())
-        } else if !self.has_text {
-            Err("模型未返回文字。".into())
-        } else {
-            Ok(())
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
+    use super::agent::AgentDecoder as StreamDecoder;
     use super::*;
     use std::io::{Read, Write};
     use std::net::TcpListener;
@@ -608,7 +437,9 @@ mod tests {
                         let body = "{\"error\":\"mock failure\"}";
                         write!(socket, "HTTP/1.1 503 Service Unavailable\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", body.len(), body).unwrap();
                     } else {
-                        let body = format!("{event}data: [DONE]\n\n");
+                        let body = format!(
+                            "{event}data: {{\"choices\":[{{\"finish_reason\":\"stop\"}}]}}\n\ndata: [DONE]\n\n"
+                        );
                         write!(
                             socket,
                             "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -841,7 +672,7 @@ mod tests {
     fn accepts_utf8_split_across_chunks() {
         let mut decoder = StreamDecoder::default();
         let bytes =
-            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\ndata: [DONE]\n".as_bytes();
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n".as_bytes();
         let mut text = String::new();
         for chunk in bytes.chunks(2) {
             decoder
@@ -865,6 +696,7 @@ mod tests {
             )
             .unwrap();
         assert!(decoder.finish().is_err());
+        let mut decoder = StreamDecoder::default();
         assert!(
             decoder
                 .push(

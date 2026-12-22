@@ -1,5 +1,5 @@
 use super::*;
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::path::PathBuf;
 
 mod command;
@@ -23,6 +23,10 @@ pub struct SearchOptions {
 pub(crate) enum AgentEvent {
     Delta {
         text: String,
+    },
+    Usage {
+        tokens: Option<u64>,
+        speed: Option<f64>,
     },
     Approval {
         id: String,
@@ -84,7 +88,7 @@ pub async fn agent_chat(
     run_agent(request_id, messages, options, search, on_event, &backend).await
 }
 
-async fn run_agent(
+pub(super) async fn run_agent(
     request_id: String,
     messages: Vec<Message>,
     options: InferenceOptions,
@@ -134,13 +138,28 @@ async fn run_agent(
             payload.push(json!({ "role": message.role, "content": content }));
         }
     }
+    let mut tokens = Some(0u64);
+    let mut generation_ms = Some(0.0);
     for round in 0..6 {
         let reply = tokio::select! {
             biased;
             _ = &mut cancelled => return Ok("cancelled"),
             result = request_reply(&service, &payload, &options, &on_event) => result?,
         };
+        tokens = tokens
+            .zip(reply.tokens)
+            .and_then(|(total, n)| total.checked_add(n));
+        generation_ms = generation_ms
+            .zip(reply.generation_ms)
+            .map(|(total, ms)| total + ms);
         let Some(call) = reply.call else {
+            let speed = tokens
+                .zip(generation_ms)
+                .filter(|(_, ms)| *ms > 0.0)
+                .map(|(n, ms)| n as f64 * 1000.0 / ms);
+            on_event
+                .send(AgentEvent::Usage { tokens, speed })
+                .map_err(|error| format!("无法显示生成统计：{error}"))?;
             return Ok("completed");
         };
         if round == 5 {
@@ -285,8 +304,19 @@ impl Action {
     }
     fn details(&self) -> String {
         match self {
-            Self::Command { command, directory } => format!("工作目录：{}\n\nPowerShell 命令：\n{}\n\n批准后将访问并解析工作目录（包括网络路径和链接）。命令拥有当前用户权限，不在沙箱中。", directory.display(), command),
-            Self::Search { query, destination, proxy } => format!("搜索服务：{destination}\n搜索代理：{}\n搜索内容：{query}\n\n搜索内容将发送到该服务。", if proxy.is_empty() { "直连" } else { proxy }),
+            Self::Command { command, directory } => format!(
+                "工作目录：{}\n\nPowerShell 命令：\n{}\n\n批准后将访问并解析工作目录（包括网络路径和链接）。命令拥有当前用户权限，不在沙箱中。",
+                directory.display(),
+                command
+            ),
+            Self::Search {
+                query,
+                destination,
+                proxy,
+            } => format!(
+                "搜索服务：{destination}\n搜索代理：{}\n搜索内容：{query}\n\n搜索内容将发送到该服务。",
+                if proxy.is_empty() { "直连" } else { proxy }
+            ),
         }
     }
     async fn execute(&self, options: &SearchOptions) -> Result<String, String> {
@@ -302,9 +332,11 @@ struct ToolCall {
     name: String,
     arguments: String,
 }
-struct Reply {
+pub(super) struct Reply {
     content: String,
     call: Option<ToolCall>,
+    tokens: Option<u64>,
+    generation_ms: Option<f64>,
 }
 
 async fn request_reply(
@@ -321,9 +353,11 @@ async fn request_reply(
     if payload.iter().any(|m| m["content"].is_array()) && !current.vision {
         return Err("当前模型服务不支持图片。".into());
     }
+    let started = std::time::Instant::now();
     let response = client.post(format!("http://127.0.0.1:{}/v1/chat/completions", service.port))
         .json(&json!({
             "messages": payload, "stream": true, "parallel_tool_calls": false,
+            "stream_options": { "include_usage": true },
             "chat_template_kwargs": { "enable_thinking": false },
             "temperature": options.temperature, "top_p": options.top_p, "max_tokens": options.max_tokens,
             "tools": [
@@ -361,11 +395,15 @@ async fn request_reply(
             break;
         }
     }
-    decoder.finish()
+    let mut reply = decoder.finish()?;
+    reply
+        .generation_ms
+        .get_or_insert_with(|| started.elapsed().as_secs_f64() * 1000.0);
+    Ok(reply)
 }
 
 #[derive(Default)]
-struct AgentDecoder {
+pub(super) struct AgentDecoder {
     pending: Vec<u8>,
     done: bool,
     content: String,
@@ -373,9 +411,11 @@ struct AgentDecoder {
     name: String,
     arguments: String,
     finish_reason: String,
+    tokens: Option<u64>,
+    generation_ms: Option<f64>,
 }
 impl AgentDecoder {
-    fn push(
+    pub(super) fn push(
         &mut self,
         bytes: &[u8],
         mut emit: impl FnMut(&str) -> Result<(), String>,
@@ -400,6 +440,18 @@ impl AgentDecoder {
                 serde_json::from_str(data).map_err(|error| format!("模型回复格式无效：{error}"))?;
             if let Some(error) = value.get("error") {
                 return Err(format!("模型错误：{error}"));
+            }
+            if let Some(n) = value["usage"]["completion_tokens"]
+                .as_u64()
+                .or_else(|| value["timings"]["predicted_n"].as_u64())
+            {
+                self.tokens = Some(n);
+            }
+            if let Some(ms) = value["timings"]["predicted_ms"]
+                .as_f64()
+                .filter(|ms| *ms > 0.0)
+            {
+                self.generation_ms = Some(ms);
             }
             let choice = &value["choices"][0];
             if let Some(text) = choice["delta"]["content"]
@@ -448,7 +500,7 @@ impl AgentDecoder {
         }
         Ok(())
     }
-    fn finish(self) -> Result<Reply, String> {
+    pub(super) fn finish(self) -> Result<Reply, String> {
         if !self.done {
             return Err("模型回复提前中断。".into());
         }
@@ -459,6 +511,8 @@ impl AgentDecoder {
         {
             Ok(Reply {
                 content: self.content,
+                tokens: self.tokens,
+                generation_ms: self.generation_ms,
                 call: Some(ToolCall {
                     id: self.id,
                     name: self.name,
@@ -473,6 +527,8 @@ impl AgentDecoder {
         {
             Ok(Reply {
                 content: self.content,
+                tokens: self.tokens,
+                generation_ms: self.generation_ms,
                 call: None,
             })
         } else {
@@ -495,10 +551,10 @@ mod tests {
     #[test]
     fn decodes_fragmented_tool_call_without_running_it() {
         let chunks = [
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"web_\",\"arguments\":\"{\\\"query\\\":\"}}]},\"finish_reason\":null}]}\n",
-                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"search\",\"arguments\":\"\\\"Rust\\\"}\"}}]},\"finish_reason\":null}]}\n",
-                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\ndata: [DONE]\n",
-            ];
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"web_\",\"arguments\":\"{\\\"query\\\":\"}}]},\"finish_reason\":null}]}\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"search\",\"arguments\":\"\\\"Rust\\\"}\"}}]},\"finish_reason\":null}]}\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\ndata: [DONE]\n",
+        ];
         let mut decoder = AgentDecoder::default();
         for chunk in chunks {
             decoder.push(chunk.as_bytes(), |_| Ok(())).unwrap();
@@ -517,12 +573,14 @@ mod tests {
     #[test]
     fn rejects_incomplete_and_parallel_calls() {
         let mut decoder = AgentDecoder::default();
-        assert!(decoder
-            .push(
-                b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1}]}}]}\n",
-                |_| Ok(())
-            )
-            .is_err());
+        assert!(
+            decoder
+                .push(
+                    b"data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1}]}}]}\n",
+                    |_| Ok(())
+                )
+                .is_err()
+        );
         assert!(AgentDecoder::default().finish().is_err());
     }
 
@@ -556,12 +614,14 @@ mod tests {
         assert!(Action::parse("web_search", r#"{"query":"Rust"}"#, &search).is_ok());
         assert!(Action::parse("web_search", r#"{"query":"Rust","extra":true}"#, &search).is_err());
         assert!(Action::parse("web_search", r#"{"query":"Rust\u202e"}"#, &search).is_err());
-        assert!(Action::parse(
-            "run_command",
-            r#"{"command":"hello","directory":"relative"}"#,
-            &search
-        )
-        .is_err());
+        assert!(
+            Action::parse(
+                "run_command",
+                r#"{"command":"hello","directory":"relative"}"#,
+                &search
+            )
+            .is_err()
+        );
         assert!(Action::parse("unknown", "{}", &search).is_err());
     }
 
@@ -648,9 +708,14 @@ mod tests {
                             r#"{"query":"Rust"}"#
                         };
                         let call = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":tool,"arguments":arguments}}]},"finish_reason":null}]});
-                        ("200 OK", format!("data: {call}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}]}}\n\ndata: [DONE]\n\n"))
+                        (
+                            "200 OK",
+                            format!(
+                                "data: {call}\n\ndata: {{\"choices\":[{{\"delta\":{{}},\"finish_reason\":\"tool_calls\"}}],\"timings\":{{\"predicted_n\":6,\"predicted_ms\":300}}}}\n\ndata: [DONE]\n\n"
+                            ),
+                        )
                     } else {
-                        ("200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n".to_owned())
+                        ("200 OK", "data: {\"choices\":[{\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}],\"timings\":{\"predicted_ms\":200}}\n\ndata: {\"choices\":[],\"usage\":{\"completion_tokens\":2}}\n\ndata: [DONE]\n\n".to_owned())
                     }
                 } else {
                     panic!("unexpected path: {path}");
@@ -775,14 +840,18 @@ mod tests {
     async fn rejecting_or_stopping_a_command_never_runs_it() {
         let (requests, events) = exercise_approval("run_command", Some(false), false, false).await;
         assert_eq!(requests.len(), 2);
-        assert!(events
-            .iter()
-            .any(|e| e["type"] == "toolResult" && e["approved"] == false && e["success"] == false));
-        assert!(requests[1]["messages"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("未执行")));
+        assert!(
+            events.iter().any(|e| e["type"] == "toolResult"
+                && e["approved"] == false
+                && e["success"] == false)
+        );
+        assert!(
+            requests[1]["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["role"] == "tool" && m["content"].as_str().unwrap().contains("未执行"))
+        );
         let (requests, events) = exercise_approval("run_command", None, false, false).await;
         assert_eq!(requests.len(), 1);
         assert!(!events.iter().any(|e| e["type"] == "toolResult"));
@@ -794,6 +863,11 @@ mod tests {
             let (requests, events) =
                 exercise_approval("web_search", Some(true), failure, false).await;
             assert_eq!(requests.len(), 3);
+            assert_eq!(requests[0]["stream_options"]["include_usage"], true);
+            assert_eq!(
+                events.last().unwrap(),
+                &json!({"type":"usage","tokens":8,"speed":16.0})
+            );
             assert!(requests[1]["search"].as_str().unwrap().contains("q=Rust"));
             assert!(events.iter().any(|e| e["type"] == "toolResult"
                 && e["approved"] == true
@@ -841,7 +915,10 @@ mod tests {
         });
         for (prompt, kind) in [
             ("执行 ps 命令", "command"),
-            ("Use the web_search tool to search for Rust programming language now.", "search"),
+            (
+                "Use the web_search tool to search for Rust programming language now.",
+                "search",
+            ),
         ] {
             check_rejected_proposal(&backend, channel.clone(), &mut receiver, prompt, kind).await;
         }

@@ -74,14 +74,14 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
                   </section>
                 </>}
                 {section === 'network' && <>
-                  <div className="settings-note">普通对话离线运行；Agent 网页搜索会在您审批后联网。</div>
+                  <div className="settings-note">本地问答无需联网；网页搜索获准后会联网。</div>
                   <section className="settings-group"><div className="section-heading"><div><h2>网络代理</h2><p>用于模型搜索和下载，留空直连。</p></div></div>
                     <div className="surface-card">
                       <div className="network-proxy-fields"><label className="field-label">模型代理<input value={fields.modelProxy} onChange={(event) => set('modelProxy', event.target.value)} placeholder="留空直连" /></label></div>
                       <div className="field-label">模型代理策略<div className="option-grid">{(['全部直连', '仅元数据', '全部使用代理', '自动尝试'] as const).map((item) => <button key={item} className={fields.proxyMode === item ? 'selected' : ''} aria-pressed={fields.proxyMode === item} onClick={() => set('proxyMode', item)}>{item}</button>)}</div></div>
                     </div>
                   </section>
-                  <section className="settings-group"><div className="section-heading"><div><h2>Agent 网页搜索</h2><p>每次搜索都需要审批，搜索词会发送至选定服务。</p></div></div>
+                  <section className="settings-group"><div className="section-heading"><div><h2>Agent 网页搜索</h2><p>搜索词会发送至选定服务。「全部允许」时不再逐次询问。</p></div></div>
                     <div className="surface-card">
                       <div className="field-label">搜索服务<div className="option-grid">{(['Bing', 'DuckDuckGo', 'SearXNG'] as const).map((item) => <button key={item} className={fields.searchProvider === item ? 'selected' : ''} aria-pressed={fields.searchProvider === item} onClick={() => set('searchProvider', item)}>{item === 'Bing' ? 'Bing 中国' : item}</button>)}</div></div>
                       {fields.searchProvider === 'SearXNG' && <label className="field-label">SearXNG 搜索地址<input value={fields.customSearchUrl} onChange={(event) => set('customSearchUrl', event.target.value)} placeholder="https://search.example.org/search" /></label>}

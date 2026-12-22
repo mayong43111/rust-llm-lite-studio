@@ -72,7 +72,6 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             backend::connect_local,
             backend::current_connection,
-            backend::chat,
             backend::stop_chat,
             backend::agent::agent_chat,
             backend::agent::resolve_agent_approval,
