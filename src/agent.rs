@@ -3,16 +3,36 @@ use crate::{
     settings::{Backend, Settings, base},
 };
 use anyhow::{Context, Result, bail, ensure};
-use reqwest::{Proxy, Url, blocking::Client, redirect::Policy};
+use futures_util::{AsyncBufReadExt, AsyncReadExt, TryStreamExt};
+use reqwest::{Client, Proxy, Url, redirect::Policy};
 use serde_json::{Value, json};
 use std::{
-    io::{BufRead, BufReader, Read},
+    net::{Ipv4Addr, TcpListener},
     os::windows::process::CommandExt,
     process::{Command, Stdio},
     time::Duration,
 };
 
-const API: &str = "http://127.0.0.1:8080";
+fn with_local_port<T>(mut start: impl FnMut(u16) -> Result<Option<T>>) -> Result<T> {
+    let mut last = String::new();
+    for _ in 0..5 {
+        let listener = match TcpListener::bind((Ipv4Addr::LOCALHOST, 0)) {
+            Ok(listener) => listener,
+            Err(e) => {
+                last = e.to_string();
+                continue;
+            }
+        };
+        let port = listener.local_addr()?.port();
+        // llama-server must bind its own socket; retry if another process wins the race.
+        drop(listener);
+        if let Some(value) = start(port)? {
+            return Ok(value);
+        }
+        last = format!("端口 {port} 被占用");
+    }
+    bail!("尝试 5 次仍无法分配本地模型端口：{last}")
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct Source {
@@ -65,15 +85,48 @@ fn parse_results(xml: &str) -> Result<Vec<Source>> {
     Ok(results)
 }
 
-fn search(client: &Client, query: &str) -> Result<Vec<Source>> {
+pub struct TurnIo {
+    runtime: tokio::runtime::Runtime,
+    stop: async_channel::Receiver<()>,
+}
+
+impl TurnIo {
+    pub fn new(stop: async_channel::Receiver<()>) -> Result<Self> {
+        Ok(Self {
+            runtime: tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?,
+            stop,
+        })
+    }
+
+    fn wait<T>(&self, task: impl Future<Output = Result<T>>) -> Result<T> {
+        self.runtime.block_on(futures_lite::future::or(
+            async {
+                let _ = self.stop.recv().await;
+                bail!("已停止生成")
+            },
+            task,
+        ))
+    }
+}
+
+async fn search(client: &Client, query: &str) -> Result<Vec<Source>> {
     let response = client
         .get("https://www.bing.com/search")
         .query(&[("format", "rss"), ("q", query)])
         .send()
+        .await
         .context("无法访问 Bing，请检查搜索代理")?
         .error_for_status()?;
     let mut xml = String::new();
-    response.take(1_000_000).read_to_string(&mut xml)?;
+    response
+        .bytes_stream()
+        .map_err(std::io::Error::other)
+        .into_async_read()
+        .take(1_000_000)
+        .read_to_string(&mut xml)
+        .await?;
     parse_results(&xml)
 }
 
@@ -109,31 +162,29 @@ fn search_client(proxy: &str) -> Result<Client> {
         .build()?)
 }
 
-pub fn search_all(proxy: &str, queries: &[String]) -> Result<(Vec<Source>, Vec<String>)> {
+pub fn search_all(
+    io: &TurnIo,
+    proxy: &str,
+    queries: &[String],
+) -> Result<(Vec<Source>, Vec<String>)> {
     ensure!((1..=2).contains(&queries.len()), "需要一至两组搜索词");
     let client = search_client(proxy)?;
     let mut groups = Vec::new();
     let mut warnings = Vec::new();
-    std::thread::scope(|scope| {
-        let tasks: Vec<_> = queries
-            .iter()
-            .map(|q| scope.spawn(|| search(&client, q)))
-            .collect();
-        for (query, task) in queries.iter().zip(tasks) {
-            match task
-                .join()
-                .unwrap_or_else(|_| Err(anyhow::anyhow!("检索线程异常退出")))
-            {
-                Ok(results) => groups.push(results),
-                Err(e) => warnings.push(format!("「{query}」检索失败：{e:#}")),
-            }
+    let results = io.wait(async {
+        Ok(futures_util::future::join_all(queries.iter().map(|q| search(&client, q))).await)
+    })?;
+    for (query, result) in queries.iter().zip(results) {
+        match result {
+            Ok(results) => groups.push(results),
+            Err(e) => warnings.push(format!("「{query}」检索失败：{e:#}")),
         }
-    });
+    }
     Ok((merge_results(groups), warnings))
 }
 
-fn local() -> Result<Client> {
-    Ok(Client::builder()
+fn local() -> Result<reqwest::blocking::Client> {
+    Ok(reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(Policy::none())
         .connect_timeout(Duration::from_secs(2))
@@ -184,6 +235,9 @@ fn worker(action: &str, text: &str, settings: Option<&Settings>) -> Result<Strin
 
 #[derive(serde::Deserialize)]
 pub struct RuntimeInfo {
+    pub port: u16,
+    pub vision: bool,
+    pub projector: Option<String>,
     pub model: String,
     pub engine: String,
     pub quantization: Option<String>,
@@ -199,20 +253,10 @@ pub fn restart(settings: &Settings, previous: &Settings) -> Result<RuntimeInfo> 
 }
 
 pub fn ready(settings: &Settings) -> Result<RuntimeInfo> {
-    let check = || -> Result<Option<RuntimeInfo>> {
-        let output = worker("Ready", "", Some(settings)).context("本地模型启动检查失败")?;
-        if output == "QWEN_START_REQUIRED" {
-            return Ok(None);
-        }
-        Ok(Some(
-            serde_json::from_str(&output).context("读取模型运行参数失败")?,
-        ))
-    };
-    if let Some(info) = check()? {
-        return Ok(info);
+    let output = worker("Ready", "", Some(settings)).context("本地模型启动检查失败")?;
+    if output != "QWEN_START_REQUIRED" {
+        return serde_json::from_str(&output).context("读取模型运行参数失败");
     }
-    // Do not let a long-lived server inherit the readiness worker's output pipes.
-    let base = base()?;
     let log = crate::console::create_log().context("无法创建模型控制台日志")?;
     let model = settings.check_model()?;
     let layers = if settings.backend == Backend::Cpu {
@@ -220,59 +264,88 @@ pub fn ready(settings: &Settings) -> Result<RuntimeInfo> {
     } else {
         settings.gpu_layers
     };
-    let mut child = runtime(install::engine(settings.backend)?)?
-        .arg("-m")
-        .arg(model)
-        .args([
-            "--offline",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "8080",
-            "-np",
-            "1",
-            "-c",
-            &settings.context.to_string(),
-            "-t",
-            &settings.threads.to_string(),
-            "-dev",
-            settings.backend.device(),
-            "-ngl",
-            &layers.to_string(),
-            "-fa",
-            "on",
-            "-ctk",
-            "f16",
-            "-ctv",
-            "f16",
-            "--reasoning",
-            "off",
-            "--spec-type",
-            "ngram-simple",
-        ])
-        .current_dir(base)
-        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log)
-        .spawn()
-        .context("启动 llama-server 失败")?;
     let client = local()?;
-    for _ in 0..90 {
-        if let Some(status) = child.try_wait()? {
-            bail!("模型进程已退出：{status}，请检查模型、运行库和推理后端")
-        }
-        if client
-            .get(format!("{API}/health"))
-            .timeout(Duration::from_secs(2))
-            .send()
-            .is_ok_and(|r| r.status().is_success())
+    let projector = settings.vision_component()?;
+    with_local_port(|port| {
+        let mut server = runtime(install::engine(settings.backend)?)?;
+        if let Some((projector, _)) = &projector
+            && projector.is_file()
         {
-            return check()?.context("本机模型服务已退出");
+            server
+                .arg("--mmproj")
+                .arg(projector)
+                .args(["--image-max-tokens", "1024"]);
         }
-        std::thread::sleep(Duration::from_secs(1));
-    }
-    bail!("模型启动超时，请检查 8080 和模型进程。")
+        let mut child = server
+            .args(["--port", &port.to_string()])
+            .arg("-m")
+            .arg(&model)
+            .args([
+                "--offline",
+                "--host",
+                "127.0.0.1",
+                "-np",
+                "1",
+                "-c",
+                &settings.context.to_string(),
+                "-t",
+                &settings.threads.to_string(),
+                "-dev",
+                settings.backend.device(),
+                "-ngl",
+                &layers.to_string(),
+                "-fa",
+                "on",
+                "-ctk",
+                "f16",
+                "-ctv",
+                "f16",
+                "--reasoning",
+                "off",
+                "--spec-type",
+                "ngram-simple",
+            ])
+            .current_dir(base()?)
+            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+            .stdin(Stdio::null())
+            .stdout(log.try_clone()?)
+            .stderr(log.try_clone()?)
+            .spawn()
+            .context("启动 llama-server 失败")?;
+        let result = (|| -> Result<Option<RuntimeInfo>> {
+            // A cold OpenCL kernel cache can take more than 90 seconds with a vision encoder.
+            for _ in 0..180 {
+                if let Some(status) = child.try_wait()? {
+                    if TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_err() {
+                        return Ok(None);
+                    }
+                    bail!("模型进程已退出：{status}，请检查模型、运行库和推理后端")
+                }
+                if client
+                    .get(format!("http://127.0.0.1:{port}/health"))
+                    .timeout(Duration::from_secs(2))
+                    .send()
+                    .is_ok_and(|r| r.status().is_success())
+                {
+                    let output =
+                        worker("Ready", &format!("{}:{port}", child.id()), Some(settings))?;
+                    if output == "QWEN_PORT_BUSY" || output == "QWEN_START_REQUIRED" {
+                        return Ok(None);
+                    }
+                    return Ok(Some(
+                        serde_json::from_str(&output).context("读取模型运行参数失败")?,
+                    ));
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            bail!("模型启动超时，请检查端口 {port} 和模型进程。")
+        })();
+        if !matches!(result, Ok(Some(_))) && child.try_wait()?.is_none() {
+            child.kill()?;
+            child.wait()?;
+        }
+        result
+    })
 }
 
 #[derive(Debug)]
@@ -286,13 +359,16 @@ pub enum Turn {
     Shell(String),
 }
 
-fn read_turn(reader: impl BufRead, mut delta: impl FnMut(&str)) -> Result<Turn> {
+async fn read_turn(
+    reader: impl futures_util::AsyncBufRead + Unpin,
+    mut delta: impl FnMut(&str, Option<f64>),
+) -> Result<Turn> {
     let mut text = String::new();
     let (mut id, mut name, mut arguments) = (String::new(), String::new(), String::new());
     let mut tool = false;
     let mut finished = false;
-    for line in reader.lines() {
-        let line = line?;
+    let mut lines = reader.lines();
+    while let Some(line) = lines.try_next().await? {
         let Some(data) = line.strip_prefix("data:") else {
             continue;
         };
@@ -349,9 +425,13 @@ fn read_turn(reader: impl BufRead, mut delta: impl FnMut(&str)) -> Result<Turn> 
                 arguments.push_str(value);
             }
         }
-        if let Some(token) = choice["delta"]["content"].as_str() {
+        let rate = chunk["timings"]["predicted_per_second"]
+            .as_f64()
+            .filter(|v| *v > 0.0);
+        let token = choice["delta"]["content"].as_str().unwrap_or_default();
+        if !token.is_empty() || rate.is_some() {
             text.push_str(token);
-            delta(token);
+            delta(token, rate);
         }
         match choice["finish_reason"].as_str() {
             None => {}
@@ -399,59 +479,87 @@ fn fit_context(
     Ok(())
 }
 
-fn request(mut body: Value, settings: &Settings) -> Result<impl BufRead> {
-    let client = local()?;
-    let props: Value = client
-        .get(format!("{API}/props"))
-        .send()?
-        .error_for_status()?
-        .json()?;
+fn request(
+    io: &TurnIo,
+    mut body: Value,
+    settings: &Settings,
+    port: u16,
+) -> Result<reqwest::RequestBuilder> {
+    let api = format!("http://127.0.0.1:{port}");
+    let client = Client::builder()
+        .no_proxy()
+        .redirect(Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(120))
+        .build()?;
+    let json_request = |request: reqwest::RequestBuilder| -> Result<Value> {
+        io.wait(async { Ok(request.send().await?.error_for_status()?.json().await?) })
+    };
+    let props = json_request(client.get(format!("{api}/props")))?;
     let expected = settings.model()?;
     ensure!(
         props["model_path"]
             .as_str()
             .is_some_and(|s| std::path::Path::new(s) == expected),
-        "8080 不是预期的本地模型，请核对模型路径并重启模型"
+        "端口 {port} 不是预期的本地模型，请核对模型路径并重启模型"
     );
     let capacity = props["default_generation_settings"]["n_ctx"]
         .as_u64()
         .context("无法读取运行中模型的上下文长度")?;
     fit_context(&mut body, capacity, |input| {
-        let template: Value = client
-            .post(format!("{API}/apply-template"))
-            .json(input)
-            .send()?
-            .error_for_status()?
-            .json()?;
+        let mut template_input = input.clone();
+        let mut images = 0;
+        for message in template_input["messages"]
+            .as_array_mut()
+            .context("缺少消息")?
+        {
+            if let Some(parts) = message["content"].as_array() {
+                images += parts.iter().filter(|p| p["type"] == "image_url").count() as u64;
+                message["content"] = json!(
+                    parts
+                        .iter()
+                        .filter_map(|p| p["text"].as_str())
+                        .collect::<String>()
+                );
+            }
+        }
+        ensure!(
+            images == 0 || props["modalities"]["vision"] == true,
+            "当前模型未加载视觉组件"
+        );
+        let template = json_request(
+            client
+                .post(format!("{api}/apply-template"))
+                .json(&template_input),
+        )?;
         let prompt = template["prompt"].as_str().context("模型模板缺少 prompt")?;
-        let tokens: Value = client
-            .post(format!("{API}/tokenize"))
-            .json(&json!({"content":prompt,"add_special":true,"parse_special":true}))
-            .send()?
-            .error_for_status()?
-            .json()?;
+        let tokens = json_request(
+            client
+                .post(format!("{api}/tokenize"))
+                .json(&json!({"content":prompt,"add_special":true,"parse_special":true})),
+        )?;
         Ok(tokens["tokens"]
             .as_array()
             .context("无法计算上下文长度")?
-            .len() as u64)
+            .len() as u64
+            + images * 1056)
     })
     .context("计算对话上下文失败")?;
-    let response = client
-        .post(format!("{API}/v1/chat/completions"))
-        .json(&body)
-        .send()?
-        .error_for_status()?;
-    Ok(BufReader::new(response))
+    Ok(client
+        .post(format!("{api}/v1/chat/completions"))
+        .json(&body))
 }
 
 pub fn auto(
+    io: &TurnIo,
     messages: &[Value],
     remaining: usize,
     settings: &Settings,
-    delta: impl FnMut(&str),
+    port: u16,
+    delta: impl FnMut(&str, Option<f64>),
 ) -> Result<Turn> {
     let mut body = json!({
-        "messages":messages,"stream":true,
+        "messages":messages,"stream":true,"timings_per_token":true,
         "temperature":settings.temperature,"top_p":settings.top_p,"max_tokens":settings.max_tokens
     });
     if remaining > 0 {
@@ -462,7 +570,15 @@ pub fn auto(
             {"type":"function","function":{"name":"shell","description":"提交单行 Windows PowerShell 7 命令供用户审批。","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"],"additionalProperties":false}}}
         ]);
     }
-    read_turn(request(body, settings)?, delta)
+    let request = request(io, body, settings, port)?;
+    io.wait(async {
+        let response = request.send().await?.error_for_status()?;
+        let stream = response
+            .bytes_stream()
+            .map_err(std::io::Error::other)
+            .into_async_read();
+        read_turn(futures_util::io::BufReader::new(stream), delta).await
+    })
 }
 
 fn query_schema(max: usize) -> Value {
@@ -531,6 +647,74 @@ impl Preview {
 
 #[cfg(test)]
 mod tests {
+    use futures_lite::future::block_on;
+    #[test]
+    fn stop_disconnects_an_idle_stream_before_the_next_token() -> Result<()> {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let url = format!("http://{}/", listener.local_addr()?);
+        let server = std::thread::spawn(move || -> Result<()> {
+            let (mut socket, _) = listener.accept()?;
+            socket.set_read_timeout(Some(Duration::from_secs(4)))?;
+            let mut headers = BufReader::new(&socket).lines();
+            while !headers.next().context("missing headers")??.is_empty() {}
+            socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n")?;
+            assert_eq!(socket.read(&mut [0])?, 0);
+            Ok(())
+        });
+        let (tx, rx) = async_channel::bounded(1);
+        let io = TurnIo::new(rx)?;
+        let result = io.wait(async {
+            let response = Client::builder()
+                .no_proxy()
+                .build()?
+                .get(url)
+                .send()
+                .await?;
+            let stream = response
+                .bytes_stream()
+                .map_err(std::io::Error::other)
+                .into_async_read();
+            read_turn(futures_util::io::BufReader::new(stream), |text, _| {
+                assert_eq!(text, "partial");
+                tx.close();
+            })
+            .await
+        });
+        assert_eq!(result.unwrap_err().to_string(), "已停止生成");
+        drop(io);
+        server.join().unwrap()
+    }
+    #[test]
+    fn retries_only_port_conflicts() {
+        let mut calls = 0;
+        let port = super::with_local_port(|port| {
+            calls += 1;
+            assert_ne!(port, 0);
+            Ok((calls == 5).then_some(port))
+        })
+        .unwrap();
+        assert_ne!(port, 0);
+        assert_eq!(calls, 5);
+        calls = 0;
+        assert!(
+            super::with_local_port::<()>(|_| {
+                calls += 1;
+                Ok(None)
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 5);
+        calls = 0;
+        assert!(
+            super::with_local_port::<()>(|_| {
+                calls += 1;
+                anyhow::bail!("engine error")
+            })
+            .is_err()
+        );
+        assert_eq!(calls, 1);
+    }
     #[test]
     fn context_keeps_newest_complete_pairs_and_current_tool_call() {
         let mut body = json!({"max_tokens":2,"messages":[
@@ -550,7 +734,12 @@ mod tests {
 
     #[test]
     fn empty_proxy_connects_directly_and_explicit_proxy_receives_request() {
-        use std::{io::Write, net::TcpListener};
+        use std::{
+            io::{BufRead, BufReader, Write},
+            net::TcpListener,
+        };
+        let (_tx, rx) = async_channel::bounded(1);
+        let io = TurnIo::new(rx).unwrap();
         for proxy in ["", "  ", "explicit"] {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let url = format!("http://{}/", listener.local_addr().unwrap());
@@ -573,7 +762,11 @@ mod tests {
                     .write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
                     .unwrap();
             });
-            assert_eq!(client.get(target).send().unwrap().status(), 204);
+            assert_eq!(
+                io.wait(async { Ok(client.get(target).send().await?.status()) })
+                    .unwrap(),
+                204
+            );
             server.join().unwrap();
         }
     }
@@ -594,23 +787,41 @@ mod tests {
     #[test]
     fn stream_rejects_partial_commands() {
         let s = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n";
-        assert!(read_turn(s.as_bytes(), |_| {}).is_err());
+        assert!(block_on(read_turn(s.as_bytes(), |_, _| {})).is_err());
         let mut live = String::new();
-        let full = read_turn(format!("{s}data: [DONE]\n").as_bytes(), |v| {
-            live.push_str(v)
-        })
+        let full = block_on(read_turn(
+            format!("{s}data: [DONE]\n").as_bytes(),
+            |v, _| live.push_str(v),
+        ))
         .unwrap();
         assert_eq!(live, "你好");
         assert!(matches!(full,Turn::Text(text) if text==live));
     }
 
     #[test]
+    fn stream_reports_server_speed_without_counting_chunks() {
+        let data = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}],\"timings\":{\"predicted_per_second\":0}}\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"！\"}}],\"timings\":{\"predicted_per_second\":9.61}}\n",
+            "data: {\"choices\":[],\"timings\":{\"predicted_per_second\":9.78}}\n",
+            "data: [DONE]\n"
+        );
+        let mut rates = Vec::new();
+        let reply = block_on(read_turn(data.as_bytes(), |_, rate| rates.push(rate))).unwrap();
+        assert!(matches!(reply,Turn::Text(s) if s=="你好！"));
+        assert_eq!(rates, [None, Some(9.61), Some(9.78)]);
+    }
+    #[test]
     fn streamed_function_requires_complete_single_call() {
         let first = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"abc","function":{"name":"web_search","arguments":"{\"queries\":"}}]}}]}"#;
         let second = r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"[\"EVE Online\"]}"}}]}}]}"#;
         let end = r#"data: {"choices":[{"finish_reason":"tool_calls","delta":{}}]}"#;
         let stream = format!("{first}\n{second}\n{end}\ndata: [DONE]\n");
-        let read = |s: &str| read_turn(s.as_bytes(), |_| panic!("工具参数不能进入正文"));
+        let read = |s: &str| {
+            block_on(read_turn(s.as_bytes(), |_, _| {
+                panic!("工具参数不能进入正文")
+            }))
+        };
         assert!(
             matches!(read(&stream),Ok(Turn::Search{id,queries,..}) if id=="abc" && queries==["EVE Online"])
         );

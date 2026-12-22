@@ -9,15 +9,21 @@ const SEARCH_LIMIT: usize = 3;
 pub enum Job {
     Ready,
     Install(Settings),
+    Switch(Settings),
     Save(Settings),
+    SaveDirectories(Settings),
     Restart,
-    Submit(Vec<Value>),
+    EnableVision,
+    Submit(Vec<Value>, async_channel::Receiver<()>),
     Run(Preview),
 }
 pub enum Output {
     Ready(agent::RuntimeInfo),
-    Installed(Settings, agent::RuntimeInfo),
-    Saved(Settings),
+    Installed(Box<Settings>, agent::RuntimeInfo),
+    Saved {
+        settings: Settings,
+        directories_only: bool,
+    },
     Text(String),
     Streamed,
     Review(Preview),
@@ -25,62 +31,94 @@ pub enum Output {
 pub struct Agent {
     settings: Settings,
     active: Settings,
+    port: Option<u16>,
 }
 
 impl Agent {
     pub fn new(settings: Settings) -> Self {
         Self {
             active: settings.clone(),
+            port: None,
             settings,
         }
     }
     pub fn execute(&mut self, job: Job, emit: impl Fn(Update)) -> Result<Output> {
-        Ok(match job {
+        let switching = matches!(job, Job::Switch(_));
+        let directories_only = matches!(job, Job::SaveDirectories(_));
+        let output = match job {
             Job::Ready => {
                 crate::install::prepare(&self.settings, false, &|text| {
                     emit(Update::Progress(text))
                 })?;
+                emit(Update::Progress("正在连接本地模型…".into()));
                 let info = agent::ready(&self.settings)?;
                 self.active = self.settings.clone();
                 self.active.model_path = info.model.clone();
                 Output::Ready(info)
             }
-            Job::Install(settings) => {
+            Job::Install(settings) | Job::Switch(settings) => {
                 settings.validate()?;
+                settings.validate_directories()?;
                 crate::install::prepare(&settings, true, &|text| emit(Update::Progress(text)))?;
-                let info = agent::ready(&settings)?;
-                settings.save()?;
-                self.settings = settings.clone();
+                emit(Update::Progress("正在启动本地模型…".into()));
+                let info = if switching {
+                    emit(Update::Restarting);
+                    agent::restart(&settings, &self.active)?
+                } else {
+                    agent::ready(&settings)?
+                };
                 self.active = settings.clone();
                 self.active.model_path = info.model.clone();
-                Output::Installed(settings, info)
-            }
-            Job::Save(settings) => {
                 settings.save()?;
                 self.settings = settings.clone();
-                Output::Saved(settings)
+                Output::Installed(Box::new(settings), info)
+            }
+            Job::Save(settings) | Job::SaveDirectories(settings) => {
+                settings.save()?;
+                self.active.model_dirs.clone_from(&settings.model_dirs);
+                self.active.model_dir.clone_from(&settings.model_dir);
+                self.settings = settings.clone();
+                Output::Saved {
+                    settings,
+                    directories_only,
+                }
             }
             Job::Restart => {
                 crate::install::prepare(&self.settings, true, &|text| {
                     emit(Update::Progress(text))
                 })?;
+                emit(Update::Restarting);
                 let info = agent::restart(&self.settings, &self.active)?;
                 self.active = self.settings.clone();
                 self.active.model_path = info.model.clone();
                 Output::Ready(info)
             }
-            Job::Submit(messages) => {
+            Job::EnableVision => {
+                self.active.check_model()?;
+                let mut settings = self.active.clone();
+                settings
+                    .download_proxy
+                    .clone_from(&self.settings.download_proxy);
+                crate::install::prepare_vision(&settings, &|text| emit(Update::Progress(text)))?;
+                emit(Update::Restarting);
+                let info = agent::restart(&settings, &self.active)?;
+                ensure!(info.vision, "服务未启用图片输入，请查看运行控制台");
+                Output::Ready(info)
+            }
+            Job::Submit(messages, stop) => {
+                let port = self.port.context("尚未连接本地模型")?;
+                let io = agent::TurnIo::new(stop)?;
                 let mut settings = self.settings.clone();
                 settings.model_path.clone_from(&self.active.model_path);
                 let result = run_turn(
                     messages,
                     |messages, remaining| {
-                        agent::auto(messages, remaining, &settings, |s| {
-                            emit(Update::Delta(s.into()))
+                        agent::auto(&io, messages, remaining, &settings, port, |s, rate| {
+                            emit(Update::Delta(s.into(), rate))
                         })
                         .context("智能助手请求失败")
                     },
-                    |queries| agent::search_all(&self.settings.proxy, queries),
+                    |queries| agent::search_all(&io, &self.settings.proxy, queries),
                     &emit,
                 )?;
                 match result {
@@ -93,7 +131,11 @@ impl Agent {
                 }
             }
             Job::Run(cmd) => Output::Text(cmd.run_approved()?),
-        })
+        };
+        if let Output::Ready(info) | Output::Installed(_, info) = &output {
+            self.port = Some(info.port);
+        }
+        Ok(output)
     }
 }
 
@@ -233,13 +275,18 @@ mod tests {
             settings.proxy = proxy;
         }
         let mut agent = Agent::new(settings);
+        agent.execute(Job::Ready, |_| {}).unwrap();
+        let (_tx, rx) = async_channel::bounded(1);
         let count = std::cell::Cell::new(0);
         let sources = std::cell::Cell::new(0);
         let result = agent
             .execute(
-                Job::Submit(vec![
-                    json!({"role":"user","content":"帮我搜索下最新的 EVE 是什么？从互联网上"}),
-                ]),
+                Job::Submit(
+                    vec![
+                        json!({"role":"user","content":"帮我搜索下最新的 EVE 是什么？从互联网上"}),
+                    ],
+                    rx,
+                ),
                 |event| match event {
                     Update::Queries(q) => {
                         println!("{q:?}");
@@ -252,7 +299,7 @@ mod tests {
                             s.iter().map(|item| &item.title).collect::<Vec<_>>()
                         )
                     }
-                    Update::Delta(text) => print!("{text}"),
+                    Update::Delta(text, _) => print!("{text}"),
                     _ => {}
                 },
             )

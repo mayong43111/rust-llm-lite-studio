@@ -1,15 +1,14 @@
 #![windows_subsystem = "windows"]
 mod agent;
+mod attachment;
 mod console;
 mod harness;
 mod install;
-mod markdown;
 mod sessions;
 mod settings;
 mod ui;
 
 use anyhow::Result;
-use eframe::egui;
 use harness::{Agent, Job, Output};
 use std::{ptr, sync::mpsc, thread, time::Instant};
 use winapi::um::{errhandlingapi::GetLastError, synchapi::CreateMutexW, winuser::*};
@@ -33,25 +32,21 @@ fn main() {
 }
 
 enum Update {
+    Restarting,
     Progress(String),
     Queries(Vec<String>),
     Sources(Vec<agent::Source>, Vec<String>),
-    Delta(String),
+    Delta(String, Option<f64>),
     Done(Result<Output>, f32),
 }
 
-fn worker(
-    ctx: egui::Context,
-    settings: settings::Settings,
-) -> (mpsc::Sender<Job>, mpsc::Receiver<Update>) {
+fn worker(settings: settings::Settings) -> (mpsc::Sender<Job>, async_channel::Receiver<Update>) {
     let (jobs, queue) = mpsc::channel();
-    let (tx, rx) = mpsc::channel();
+    let (tx, rx) = async_channel::unbounded();
     thread::spawn(move || {
         let mut agent = Agent::new(settings);
         let emit = |msg| {
-            if tx.send(msg).is_ok() {
-                ctx.request_repaint()
-            }
+            let _ = tx.try_send(msg);
         };
         for job in queue {
             let start = Instant::now();
@@ -80,31 +75,12 @@ fn run() -> Result<()> {
             return Ok(());
         }
     }
+    let sessions = sessions::Sessions::load()?;
     let icon = image::load_from_memory_with_format(
         include_bytes!("..\\app.ico"),
         image::ImageFormat::Ico,
-    )?
-    .into_rgba8();
-    let logo = egui::ColorImage::from_rgba_unmultiplied(
-        [icon.width() as usize, icon.height() as usize],
-        icon.as_raw(),
-    );
-    let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(egui::IconData {
-                width: icon.width(),
-                height: icon.height(),
-                rgba: icon.into_raw(),
-            })
-            .with_inner_size([1080., 740.])
-            .with_min_inner_size([760., 540.]),
-        centered: true,
-        ..Default::default()
-    };
-    eframe::run_native(
-        TITLE,
-        options,
-        Box::new(|cc| Ok(Box::new(ui::App::new(&cc.egui_ctx, settings, logo)?))),
-    )
-    .map_err(|e| anyhow::anyhow!("启动界面失败：{e}"))
+    )?;
+    let mut png = std::io::Cursor::new(Vec::new());
+    icon.write_to(&mut png, image::ImageFormat::Png)?;
+    ui::run(settings, sessions, png.into_inner())
 }

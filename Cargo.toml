@@ -11,19 +11,25 @@ winresource = "0.1"
 
 [dependencies]
 anyhow = "1"
-eframe = { version = "0.31.1", default-features = false, features = ["default_fonts", "wgpu"] }
-pulldown-cmark = { version = "0.12", default-features = false }
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["gpui-pre", "component", "assets"] }
+async-channel = "2.5"
+futures-lite = "2"
+futures-util = { version = "0.3", features = ["io"] }
+jiff = "1.1"
+tokio = { version = "1", features = ["rt", "net", "time"] }
 url = { version = "2", features = ["serde"] }
-image = { version = "0.25", default-features = false, features = ["ico", "png"] }
-wgpu = { version = "24", default-features = false, features = ["dx12"] }
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls"] }
+image = { version = "0.25", default-features = false, features = ["ico", "png", "jpeg", "webp"] }
+arboard = "3.7"
+base64 = "0.22"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "stream"] }
 roxmltree = "0.20"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 tempfile = "3"
-winapi = { version = "0.3", features = ["winuser", "synchapi", "winbase", "errhandlingapi", "winerror", "fileapi", "commdlg"] }
+winapi = { version = "0.3", features = ["winuser", "synchapi", "winbase", "errhandlingapi", "winerror", "fileapi"] }
+rfd = { version = "0.15", default-features = false }
 
 [profile.release]
 strip = true

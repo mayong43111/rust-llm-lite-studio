@@ -39,14 +39,31 @@ if ($action -eq 'Ready') {
         if (!(Test-Path -LiteralPath $path -PathType Leaf)) { throw "缺少文件：$path" }
     }
 }
-if (!(Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)) {
-    if (Get-NetTCPConnection -State Listen -LocalPort 8080 -ErrorAction SilentlyContinue) {
-        throw '8080 已被其他程序占用。'
-    }
-    return 'QWEN_START_REQUIRED'
+$servers = @(Get-Process llama-server -ErrorAction SilentlyContinue | Where-Object Path -eq $exe)
+if (!$servers.Count) {
+    Write-Output 'QWEN_START_REQUIRED'
+    exit 0
 }
-$api = 'http://127.0.0.1:8080'
-for ($i=0; $i -lt 90; $i++) {
+if ($command) {
+    $expectedId, $port = $command.Split(':')
+    $server = $servers | Where-Object Id -eq ([int]$expectedId)
+    if (!$server) { return 'QWEN_START_REQUIRED' }
+} else {
+    if ($servers.Count -ne 1) { throw '发现多个相同引擎进程，无法确定本地服务。' }
+    $server = $servers[0]
+    if ($server.CommandLine -notmatch '\s--port\s+(\d+)(?:\s|$)') { throw '无法读取模型监听端口。' }
+    $port = $Matches[1]
+}
+$port = [uint16]$port
+$api = "http://127.0.0.1:$port"
+for ($i=0; $i -lt 180; $i++) {
+    if ($server.HasExited) { return 'QWEN_START_REQUIRED' }
+    $owner = (Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort $port -ErrorAction SilentlyContinue).OwningProcess
+    if (!$owner) { Start-Sleep 1; continue }
+    if ($owner -ne $server.Id) {
+        if ($command) { return 'QWEN_PORT_BUSY' }
+        throw "端口 $port 不属于目标模型进程。"
+    }
     try {
         $status = (Invoke-WebRequest "$api/health" -NoProxy -TimeoutSec 2 -SkipHttpErrorCheck).StatusCode
     } catch [System.Net.Http.HttpRequestException], [System.Threading.Tasks.TaskCanceledException] {
@@ -54,11 +71,9 @@ for ($i=0; $i -lt 90; $i++) {
         continue
     }
     if ($status -eq '200') {
-        $owner = (Get-NetTCPConnection -State Listen -LocalAddress 127.0.0.1 -LocalPort 8080).OwningProcess
-        $server = Get-Process -Id $owner
         $props = Invoke-RestMethod "$api/props" -NoProxy -TimeoutSec 5
-        if ($server.Path -ne $exe -or $props.model_path -ne $model) {
-            throw '8080 不是预期的本地模型服务，请检查路径或关闭原服务。'
+        if ($server.HasExited -or $server.Path -ne $exe -or $props.model_path -ne $model) {
+            throw "端口 $port 不是预期的本地模型服务，请检查路径或关闭原服务。"
         }
         if ($action -eq 'Restart') {
             Stop-Process -Id $server.Id -ErrorAction Stop
@@ -67,7 +82,10 @@ for ($i=0; $i -lt 90; $i++) {
         }
         $argsText = $server.CommandLine -replace '"[^"]*"', ''
         return [ordered]@{
+            port = $port
             model = $props.model_path
+            vision = [bool]$props.modalities.vision
+            projector = if ($server.CommandLine -match '\s(?:--mmproj|-mm)\s+(?:"([^"]+)"|(\S+))') { if ($Matches[1]) { $Matches[1] } else { $Matches[2] } }
             engine = $server.Path
             quantization = $props.model_ftype
             context = $props.default_generation_settings.n_ctx
@@ -78,4 +96,4 @@ for ($i=0; $i -lt 90; $i++) {
     }
     Start-Sleep 1
 }
-throw '模型启动超时，请检查 8080 和模型进程。'
+throw "模型启动超时，请检查端口 $port 和模型进程。"

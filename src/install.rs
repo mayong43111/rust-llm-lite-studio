@@ -1,4 +1,4 @@
-use crate::settings::{Backend, MODEL, Settings, base};
+use crate::settings::{Backend, Settings, Weight, base};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     Proxy, StatusCode,
@@ -14,9 +14,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const MODEL_SIZE: u64 = 4_614_305_248;
-const MODEL_HASH: &str = "a6bc75d3adf4fc9b0b2b4810bbc2f523dbe961a0d92d3d4c5344242e7757cb1b";
-const REV: &str = "4efb09e6cf66d8529674c1112363121b90ab7d1e";
 const SAMPLE: u64 = 512 * 1024;
 const MIB: u64 = 1024 * 1024;
 type Report<'a> = dyn Fn(String) + 'a;
@@ -127,7 +124,7 @@ fn client(proxy: &str) -> Result<Client> {
     Ok(builder.build()?)
 }
 
-fn probe(client: &Client, url: &str) -> Result<f64> {
+fn probe(client: &Client, url: &str, size: u64) -> Result<f64> {
     let start = Instant::now();
     let mut response = client
         .get(url)
@@ -140,7 +137,7 @@ fn probe(client: &Client, url: &str) -> Result<f64> {
             && response
                 .headers()
                 .get(CONTENT_RANGE)
-                .is_some_and(|v| v == format!("bytes 0-{}/{MODEL_SIZE}", SAMPLE - 1).as_str()),
+                .is_some_and(|v| v == format!("bytes 0-{}/{size}", SAMPLE - 1).as_str()),
         "服务器未返回正确的模型区间"
     );
     let mut sample = vec![0; SAMPLE as usize];
@@ -149,16 +146,20 @@ fn probe(client: &Client, url: &str) -> Result<f64> {
     Ok(SAMPLE as f64 / start.elapsed().as_secs_f64() / MIB as f64)
 }
 
-fn mirrors(client: &Client, report: &Report) -> Result<Vec<String>> {
+fn mirrors(client: &Client, weight: &Weight, report: &Report) -> Result<Vec<String>> {
     report("正在并行测速：Hugging Face / HF-Mirror".into());
-    let urls = ["huggingface.co", "hf-mirror.com"]
-        .map(|host| format!("https://{host}/Mungert/Qwen3-8B-GGUF/resolve/{REV}/{MODEL}"));
+    let urls = ["huggingface.co", "hf-mirror.com"].map(|host| {
+        format!(
+            "https://{host}/{}/resolve/{}/{}",
+            weight.repo, weight.revision, weight.file
+        )
+    });
     let mut ranked = vec![];
     let mut notes = vec![];
     std::thread::scope(|scope| -> Result<()> {
         let tasks = urls
             .each_ref()
-            .map(|url| scope.spawn(|| probe(client, url)));
+            .map(|url| scope.spawn(|| probe(client, url, weight.size)));
         for (url, task) in urls.iter().zip(tasks) {
             let host = reqwest::Url::parse(url)?.host_str().unwrap().to_owned();
             match task.join().map_err(|_| anyhow::anyhow!("测速线程退出"))? {
@@ -267,8 +268,7 @@ fn download(
         return Err(e);
     }
     ensure!(!dest.exists(), "目标文件已存在，未覆盖：{}", dest.display());
-    fs::hard_link(&part, dest)?;
-    fs::remove_file(part)?;
+    tempfile::TempPath::try_from_path(&part)?.persist_noclobber(dest)?;
     Ok(())
 }
 
@@ -298,11 +298,11 @@ fn unpack(client: &Client, root: &Path, pkg: Package, report: &Report) -> Result
     Ok(())
 }
 
-fn install_model(client: &Client, model: &Path, report: &Report) -> Result<()> {
+fn install_model(client: &Client, model: &Path, weight: &Weight, report: &Report) -> Result<()> {
     fs::create_dir_all(model.parent().context("模型目录无效")?)?;
     let mut errors = vec![];
-    for url in mirrors(client, report)? {
-        match download(client, &url, model, MODEL_SIZE, MODEL_HASH, report) {
+    for url in mirrors(client, weight, report)? {
+        match download(client, &url, model, weight.size, weight.sha256, report) {
             Ok(()) => return Ok(()),
             Err(e) => {
                 let error = format!("{url}：{e:#}");
@@ -314,7 +314,7 @@ fn install_model(client: &Client, model: &Path, report: &Report) -> Result<()> {
     bail!("模型下载未完成：{}", errors.join("；"))
 }
 
-fn check_space(root: &Path, model: &Path) -> Result<()> {
+fn check_space(root: &Path, model: &Path, size: u64) -> Result<()> {
     use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
     let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0u64;
@@ -336,7 +336,7 @@ fn check_space(root: &Path, model: &Path) -> Result<()> {
     } else {
         0
     };
-    let required = MODEL_SIZE.saturating_sub(downloaded) + 512 * MIB;
+    let required = size.saturating_sub(downloaded) + 512 * MIB;
     ensure!(
         free >= required,
         "安装磁盘空间不足：需 {} MiB，剩余 {} MiB",
@@ -346,18 +346,41 @@ fn check_space(root: &Path, model: &Path) -> Result<()> {
     Ok(())
 }
 
+pub fn prepare_vision(settings: &Settings, report: &Report) -> Result<()> {
+    let (path, weight) = settings
+        .vision_component()?
+        .context("此模型没有可用的视觉组件")?;
+    if !path.try_exists()? {
+        let dir = path.parent().context("视觉组件目录无效")?;
+        fs::create_dir_all(dir)?;
+        check_space(dir, &path, weight.size)?;
+        install_model(&client(&settings.download_proxy)?, &path, weight, report)?;
+    }
+    verify(&path, weight.size, weight.sha256).context("视觉组件校验失败")
+}
+
 pub fn prepare(settings: &Settings, allow_model: bool, report: &Report) -> Result<()> {
     let model = settings.model()?;
+    let weight = settings.model_id.weight();
     let missing = !model.try_exists()? && settings.model_path.is_empty();
     if missing {
         ensure!(allow_model, "请选择自动下载或指定本地 GGUF");
     } else {
         settings.check_model()?;
     }
+    if let Some((path, weight)) = settings.vision_component()?
+        && path.try_exists()?
+    {
+        report("正在校验本地视觉组件…".into());
+        verify(&path, weight.size, weight.sha256)
+            .with_context(|| format!("视觉组件不匹配，请检查 {}", path.display()))?;
+    }
     let root = base()?;
     fs::create_dir_all(&root)?;
     if missing {
-        check_space(&root, &model)?;
+        let dir = settings.download_dir(settings.model_id)?;
+        fs::create_dir_all(&dir).with_context(|| format!("无法创建下载目录：{}", dir.display()))?;
+        check_space(&dir, &model, weight.size)?;
     }
     let ps = powershell()?;
     let exe = engine(settings.backend)?;
@@ -373,7 +396,7 @@ pub fn prepare(settings: &Settings, allow_model: bool, report: &Report) -> Resul
             .context("安装 llama.cpp 失败")?;
     }
     if missing {
-        install_model(&client, &model, report)?;
+        install_model(&client, &model, weight, report)?;
     }
     report("正在启动本地模型…".into());
     Ok(())
@@ -444,13 +467,14 @@ mod tests {
                 "程序未能启动"
             );
         }
-        let path = root.path().join(MODEL);
+        let weight = Settings::default().model_id.weight();
+        let path = root.path().join(weight.file);
         let original = File::open(Settings::default().check_model()?)?;
         std::io::copy(
-            &mut original.take(MODEL_SIZE - 16 * MIB),
+            &mut original.take(weight.size - 16 * MIB),
             &mut File::create(path.with_extension("part"))?,
         )?;
-        install_model(&client, &path, &report)?;
-        verify(&path, MODEL_SIZE, MODEL_HASH)
+        install_model(&client, &path, weight, &report)?;
+        verify(&path, weight.size, weight.sha256)
     }
 }
