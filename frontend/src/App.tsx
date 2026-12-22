@@ -1,0 +1,721 @@
+import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import Markdown from 'react-markdown'
+import remarkGfm from 'remark-gfm'
+import {
+  ArrowUp,
+  BookOpen,
+  Bot,
+  Boxes,
+  ChevronDown,
+  Compass,
+  History,
+  Lightbulb,
+  LoaderCircle,
+  MessageCircle,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Paperclip,
+  PenLine,
+  Plus,
+  Scan,
+  Settings2,
+  Sparkles,
+  Square,
+  TerminalSquare,
+  Trash2,
+  X,
+} from 'lucide-react'
+import { ConsolePage } from './pages/ConsolePage'
+import { ModelsPage } from './pages/ModelsPage'
+import { SettingsPage } from './pages/SettingsPage'
+import type { SettingsSection } from './pages/SettingsPage'
+import { agentChat, chat, connectLocal, currentConnection, defaultEngine, desktopAvailable, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
+import type { ChatInput, Connection, LocalModel } from './backend'
+import { defaultSettings, loadSettings, searchOptions, SETTINGS_KEY, validateSettings } from './settings'
+import type { AppSettings } from './settings'
+import { addImage, captureScreen, deleteImages, readImage } from './attachments'
+import { displayPath, samePath } from './paths'
+import type { Attachment } from './attachments'
+import './App.css'
+import './pages.css'
+
+type Draft = {
+  id: string
+  text: string
+  updatedAt: number
+  messages: ChatMessage[]
+  attachments: Attachment[]
+}
+
+type ChatMessage = {
+  id: string
+  role: 'user' | 'assistant'
+  content: string
+  status: 'complete' | 'streaming' | 'error' | 'stopped'
+  error?: string
+  attachments?: Attachment[]
+  steps?: AgentStep[]
+}
+
+type AgentStep = { id: string; kind: 'command' | 'search'; details: string; status: 'pending' | 'running' | 'completed' | 'failed' | 'rejected' | 'interrupted'; result?: string; error?: string }
+type Generation = { id: string; draftId: string; answerId: string }
+
+type StoredDrafts = {
+  drafts: Draft[]
+  activeId: string
+  theme: 'light' | 'dark'
+}
+
+const STORAGE_KEY = 'lite-assistant.drafts.v1'
+type Page = 'chat' | 'models' | 'console' | 'settings'
+
+function createDraft(): Draft {
+  return { id: crypto.randomUUID(), text: '', updatedAt: Date.now(), messages: [], attachments: [] }
+}
+
+function validAttachment(value: unknown): value is Attachment {
+  return typeof value === 'object' && value !== null && 'id' in value && typeof value.id === 'string' &&
+    'name' in value && typeof value.name === 'string'
+}
+
+function validMessage(message: unknown): message is ChatMessage {
+  return typeof message === 'object' && message !== null &&
+    'id' in message && typeof message.id === 'string' &&
+    'role' in message && (message.role === 'user' || message.role === 'assistant') &&
+    'content' in message && typeof message.content === 'string' &&
+    'status' in message && ['complete', 'streaming', 'error', 'stopped'].includes(String(message.status)) &&
+    (!('error' in message) || typeof message.error === 'string') &&
+    (!('attachments' in message) || (Array.isArray(message.attachments) && message.attachments.every(validAttachment))) &&
+    (!('steps' in message) || (Array.isArray(message.steps) && message.steps.every((step: unknown) =>
+      typeof step === 'object' && step !== null && 'id' in step && typeof step.id === 'string' &&
+      'kind' in step && (step.kind === 'command' || step.kind === 'search') &&
+      'details' in step && typeof step.details === 'string' && 'status' in step &&
+      ['pending', 'running', 'completed', 'failed', 'rejected', 'interrupted'].includes(String(step.status)) &&
+      (!('result' in step) || typeof step.result === 'string') && (!('error' in step) || typeof step.error === 'string'))))
+}
+
+function draftTitle(draft: Draft): string {
+  return (draft.messages.find((message) => message.role === 'user')?.content || draft.text)
+    .replace(/\s+/g, ' ').trim() || '新对话'
+}
+
+function loadDrafts(): StoredDrafts {
+  const saved = localStorage.getItem(STORAGE_KEY)
+  if (saved) {
+    const data: unknown = JSON.parse(saved)
+    if (
+      typeof data === 'object' && data !== null &&
+      'drafts' in data && Array.isArray(data.drafts) &&
+      data.drafts.every((draft: unknown) =>
+        typeof draft === 'object' && draft !== null &&
+        'id' in draft && typeof draft.id === 'string' &&
+        'text' in draft && typeof draft.text === 'string' &&
+        'updatedAt' in draft && typeof draft.updatedAt === 'number' &&
+        (!('attachments' in draft) || (Array.isArray(draft.attachments) && draft.attachments.every(validAttachment))) &&
+        (!('messages' in draft) || (Array.isArray(draft.messages) && draft.messages.every(validMessage))),
+      ) &&
+      'activeId' in data && typeof data.activeId === 'string' &&
+      data.drafts.some((draft: Draft) => draft.id === data.activeId)
+    ) {
+      const theme = 'theme' in data && data.theme === 'dark' ? 'dark' : 'light'
+      const drafts: Draft[] = data.drafts.map((draft: Draft) => ({
+        ...draft,
+        attachments: draft.attachments ?? [],
+        messages: (draft.messages ?? []).map((message) =>
+          message.status === 'streaming' ? { ...message, status: 'stopped' as const, steps: message.steps?.map((step) => step.status === 'pending' || step.status === 'running' ? { ...step, status: 'interrupted' as const } : step) } : message,
+        ),
+      }))
+      return { drafts, activeId: data.activeId, theme }
+    }
+    throw new Error('草稿数据格式不正确')
+  }
+  const draft = createDraft()
+  return { drafts: [draft], activeId: draft.id, theme: 'light' }
+}
+
+const prompts = [
+  { icon: Lightbulb, label: '解释一个概念', text: '请用通俗易懂的语言解释：' },
+  { icon: PenLine, label: '帮我整理文字', text: '请帮我整理下面的文字，让表达更加清晰：\n' },
+  { icon: Compass, label: '一起梳理思路', text: '请帮我梳理一下这个问题的思路：' },
+  { icon: BookOpen, label: '学习新知识', text: '我想了解这个话题，请从基础开始介绍：' },
+]
+
+function App() {
+  const [initial] = useState(() => {
+    try {
+      return { data: loadDrafts(), error: '' }
+    } catch {
+      const draft = createDraft()
+      return { data: { drafts: [draft], activeId: draft.id, theme: 'light' as const }, error: '无法读取本地草稿，请检查本地存储。' }
+    }
+  })
+  const [drafts, setDrafts] = useState(initial.data.drafts)
+  const [activeId, setActiveId] = useState(initial.data.activeId)
+  const [storageError, setStorageError] = useState(initial.error)
+  const [theme, setTheme] = useState<'light' | 'dark'>(initial.data.theme)
+  const [page, setPage] = useState<Page>('chat')
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('runtime')
+  const [connection, setConnection] = useState<Connection | null>(null)
+  const [settingsInitial] = useState(() => {
+    try { return { data: loadSettings(), error: '' } }
+    catch { return { data: { ...defaultSettings }, error: '无法读取设置，请检查本地存储。' } }
+  })
+  const [settings, setSettings] = useState<AppSettings>(settingsInitial.data)
+  const [settingsError, setSettingsError] = useState(settingsInitial.error)
+  const [activeSettings, setActiveSettings] = useState<AppSettings | null>(null)
+  const [models, setModels] = useState<LocalModel[]>([])
+  const [modelsError, setModelsError] = useState('')
+  const [port, setPort] = useState('')
+  const [connecting, setConnecting] = useState(false)
+  const [loadingModelPath, setLoadingModelPath] = useState<string | null>(null)
+  const [connectionError, setConnectionError] = useState('')
+  const [chatError, setChatError] = useState('')
+  const [images, setImages] = useState<Record<string, string>>({})
+  const [addingImage, setAddingImage] = useState(false)
+  const [generation, setGeneration] = useState<Generation | null>(null)
+  const [agentEnabled, setAgentEnabled] = useState(false)
+  const [approvalBusy, setApprovalBusy] = useState<string | null>(null)
+  const [stopping, setStopping] = useState(false)
+  const draftsRef = useRef(drafts)
+  const activeIdRef = useRef(activeId)
+  const themeRef = useRef(theme)
+  const generationRef = useRef<Generation | null>(null)
+  const addingImageRef = useRef(false)
+  const inputRef = useRef<HTMLTextAreaElement>(null)
+  const modelPickerRef = useRef<HTMLDetailsElement>(null)
+  const messagesRef = useRef<HTMLDivElement>(null)
+  const fileRef = useRef<HTMLInputElement>(null)
+  const followMessages = useRef(true)
+  const legacyModelChecked = useRef(false)
+  const active = drafts.find((draft) => draft.id === activeId)
+  const recent = drafts.filter((draft) => draft.text.trim() || draft.messages.length || draft.attachments.length).sort((a, b) => b.updatedAt - a.updatedAt)
+  const title = active ? draftTitle(active) : '新对话'
+  const loadingModelName = loadingModelPath && (models.find((model) => model.path === loadingModelPath)?.name ?? loadingModelPath.split(/[/\\]/).pop() ?? loadingModelPath)
+  const imageIds = JSON.stringify([...(active?.attachments ?? []), ...(active?.messages.flatMap((message) => message.attachments ?? []) ?? [])].map((item) => item.id))
+
+  useEffect(() => {
+    if (!desktopAvailable) return
+    void defaultEngine().then((path) => {
+      if (path) setSettings((current) => current.enginePath ? current : { ...current, enginePath: path })
+    }).catch((error: unknown) => setModelsError(String(error)))
+  }, [])
+
+  useEffect(() => {
+    if (!desktopAvailable) return
+    let active = true
+    void (async () => {
+      try {
+        let items = await listModels(settings.modelDirectory)
+        if (!active) return
+        setModels(items)
+        setModelsError('')
+        if (!legacyModelChecked.current) {
+          legacyModelChecked.current = true
+          const legacy = settingsInitial.data.modelPath
+          if (legacy && !items.some((model) => samePath(model.path, legacy))) {
+            if (await registerModel(legacy, false)) items = await listModels(settings.modelDirectory)
+            if (active) setModels(items)
+          }
+        }
+      } catch (error) { if (active) setModelsError(String(error)) }
+    })()
+    return () => { active = false }
+  }, [settings.modelDirectory, settingsInitial.data.modelPath])
+
+  useEffect(() => {
+    let active = true
+    const ids: string[] = JSON.parse(imageIds)
+    void Promise.all(ids.map(async (id) => [id, await readImage(id)] as const)).then((entries) => {
+      if (active) setImages(Object.fromEntries(entries))
+    }).catch((error: unknown) => { if (active) setChatError(String(error)) })
+    return () => { active = false }
+  }, [imageIds])
+
+  useLayoutEffect(() => {
+    const input = inputRef.current
+    if (!input) return
+    input.style.height = 'auto'
+    input.style.height = `${Math.min(input.scrollHeight, 168)}px`
+  }, [activeId, active?.text])
+
+  useLayoutEffect(() => {
+    followMessages.current = true
+  }, [activeId])
+
+  useLayoutEffect(() => {
+    const element = messagesRef.current
+    if (element && followMessages.current) element.scrollTop = element.scrollHeight
+  }, [activeId, active?.messages])
+
+  function saveDrafts(nextDrafts: Draft[], nextActiveId: string) {
+    draftsRef.current = nextDrafts
+    activeIdRef.current = nextActiveId
+    setDrafts(nextDrafts)
+    setActiveId(nextActiveId)
+    if (initial.error) return
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ drafts: nextDrafts, activeId: nextActiveId, theme: themeRef.current }))
+      setStorageError('')
+    } catch {
+      setStorageError('无法保存草稿，请检查本地存储。')
+    }
+  }
+
+  function changeTheme(nextTheme: 'light' | 'dark') {
+    themeRef.current = nextTheme
+    setTheme(nextTheme)
+    saveDrafts(draftsRef.current, activeIdRef.current)
+  }
+
+  function saveSettings(next: AppSettings): boolean {
+    if (settingsInitial.error) return false
+    try {
+      localStorage.setItem(SETTINGS_KEY, JSON.stringify(next))
+      setSettings(next)
+      setSettingsError('')
+      return true
+    } catch {
+      setSettingsError('无法保存设置，请检查本地存储。')
+      return false
+    }
+  }
+
+  async function refreshModels(directory = settings.modelDirectory) {
+    try { setModels(await listModels(directory)); setModelsError('') }
+    catch (error) { setModelsError(String(error)) }
+  }
+
+  async function start(path = settings.modelPath, current = settings) {
+    if (generationRef.current || connecting) return
+    const next = { ...current, modelPath: path }
+    const invalid = validateSettings(next)
+    if (invalid) { setConnectionError(invalid); return }
+    if (!next.enginePath || !next.modelPath) { setConnectionError('请选择本机 llama-server 和模型文件。'); return }
+    setConnecting(true)
+    setLoadingModelPath(next.modelPath)
+    setConnectionError('')
+    setConnection(null)
+    setActiveSettings(null)
+    try {
+      const current = await startModel({
+        enginePath: next.enginePath, modelPath: next.modelPath, projectorPath: next.projectorPath,
+        backend: next.backend, context: Number(next.context), threads: Number(next.threads), layers: Number(next.layers),
+      })
+      setConnection(current)
+      setActiveSettings(next)
+      saveSettings(next)
+    } catch (error) {
+      try {
+        const current = await currentConnection()
+        setConnection(current)
+        if (current && current.port === connection?.port) setActiveSettings(activeSettings)
+        setConnectionError(String(error))
+      } catch (statusError) { setConnectionError(`${String(error)}；无法读取连接状态：${String(statusError)}`) }
+    }
+    finally { setLoadingModelPath(null); setConnecting(false) }
+  }
+
+  async function stopRuntime() {
+    if (generationRef.current || connecting) return
+    setConnecting(true)
+    try {
+      await stopModel()
+      setConnection(null)
+      setActiveSettings(null)
+      setConnectionError('')
+    } catch (error) { setConnectionError(String(error)) }
+    finally { setConnecting(false) }
+  }
+
+  function updateText(text: string) {
+    saveDrafts(draftsRef.current.map((draft) =>
+      draft.id === activeIdRef.current ? { ...draft, text, updatedAt: Date.now() } : draft,
+    ), activeIdRef.current)
+  }
+
+  function updateDraft(id: string, update: (draft: Draft) => Draft) {
+    saveDrafts(draftsRef.current.map((draft) => draft.id === id ? update(draft) : draft), activeIdRef.current)
+  }
+
+  async function connect() {
+    if (!desktopAvailable) {
+      setConnectionError('请在桌面程序中连接本地模型服务。')
+      return
+    }
+    const value = Number(port)
+    if (!Number.isInteger(value) || value < 1 || value > 65535) {
+      setConnectionError('请输入 1 到 65535 之间的服务端口。')
+      return
+    }
+    setConnecting(true)
+    setConnectionError('')
+    try {
+      setConnection(await connectLocal(value))
+      setActiveSettings(null)
+    } catch (error) {
+      setConnectionError(String(error))
+    } finally {
+      setConnecting(false)
+    }
+  }
+
+  async function submit() {
+    const draft = draftsRef.current.find((item) => item.id === activeIdRef.current)
+    if (!draft || !connection || generationRef.current || addingImage || (!draft.text.trim() && !draft.attachments.length)) return
+    if (draft.attachments.length && !connection.vision) { setChatError('当前模型不支持图片，请启用匹配的视觉组件。'); return }
+    const input: { role: 'user' | 'assistant'; content: string; attachments?: Attachment[] }[] = []
+    for (let i = 0; i + 1 < draft.messages.length; i += 2) {
+      const question = draft.messages[i]
+      const answer = draft.messages[i + 1]
+      if (question.role === 'user' && answer.role === 'assistant' && answer.status === 'complete') {
+        input.push({ role: 'user', content: question.content, attachments: question.attachments }, { role: 'assistant', content: answer.content })
+      }
+    }
+    const question: ChatMessage = { id: crypto.randomUUID(), role: 'user', content: draft.text.trim() || '请描述这张图片。', status: 'complete', attachments: draft.attachments }
+    const answer: ChatMessage = { id: crypto.randomUUID(), role: 'assistant', content: '', status: 'streaming' }
+    const request = { id: crypto.randomUUID(), draftId: draft.id, answerId: answer.id }
+    setChatError('')
+    generationRef.current = request
+    setGeneration(request)
+    followMessages.current = true
+    let inserted = false
+    const updateAnswer = (change: (message: ChatMessage) => ChatMessage) => updateDraft(draft.id, (item) => ({
+      ...item,
+      messages: item.messages.map((message) => message.id === answer.id ? change(message) : message),
+    }))
+    try {
+      const context = [...input.slice(-100), { role: 'user' as const, content: question.content, attachments: question.attachments }]
+      let remaining = 3
+      const payload: ChatInput[] = []
+      for (const item of context.slice().reverse()) {
+        const selected = connection.vision && remaining > 0 ? (item.attachments ?? []).slice(-remaining) : []
+        remaining -= selected.length
+        payload.unshift({ role: item.role, content: item.content, ...(selected.length ? { images: await Promise.all(selected.map((attachment) => readImage(attachment.id))) } : {}) })
+      }
+      updateDraft(draft.id, (item) => ({ ...item, text: '', attachments: [], updatedAt: Date.now(), messages: [...item.messages, question, answer] }))
+      inserted = true
+      const options = {
+        temperature: Number(settings.temperature), topP: Number(settings.topP), maxTokens: Number(settings.maxTokens),
+      }
+      const onText = (text: string) => updateAnswer((message) => ({ ...message, content: message.content + text }))
+      const outcome = agentEnabled
+        ? await agentChat(request.id, payload, options, searchOptions(settings), (event) => {
+          if (event.type === 'delta') onText(event.text)
+          else if (event.type === 'approval') updateAnswer((message) => ({ ...message, steps: [...(message.steps ?? []), { id: event.id, kind: event.kind, details: event.details, status: 'pending' }] }))
+          else updateAnswer((message) => ({ ...message, steps: (message.steps ?? []).map((step) => step.id === event.id ? { ...step, status: event.approved ? event.success ? 'completed' : 'failed' : 'rejected', result: event.result } : step) }))
+        })
+        : await chat(request.id, payload, options, onText)
+      updateAnswer((message) => ({ ...message, status: outcome === 'completed' ? 'complete' : 'stopped' }))
+    } catch (error) {
+      if (inserted) updateAnswer((message) => ({ ...message, status: 'error', error: String(error) }))
+      else setChatError(String(error))
+    } finally {
+      if (inserted) updateAnswer((message) => ({ ...message, steps: message.steps?.map((step) => step.status === 'pending' || step.status === 'running' ? { ...step, status: 'interrupted' } : step) }))
+      generationRef.current = null
+      setGeneration(null)
+      setStopping(false)
+      setApprovalBusy(null)
+    }
+  }
+
+  async function decideApproval(step: AgentStep, approved: boolean) {
+    const request = generationRef.current
+    if (!request || approvalBusy || step.status !== 'pending') return
+    setApprovalBusy(step.id)
+    const updateStep = (change: (item: AgentStep) => AgentStep) => updateDraft(request.draftId, (draft) => ({
+      ...draft, messages: draft.messages.map((message) => message.id === request.answerId ? {
+        ...message, steps: message.steps?.map((item) => item.id === step.id ? change(item) : item),
+      } : message),
+    }))
+    try {
+      await resolveAgentApproval(request.id, step.id, approved)
+      updateStep((item) => item.status === 'pending' ? { ...item, status: approved ? 'running' : 'rejected', error: undefined } : item)
+    } catch (error) {
+      updateStep((item) => ({ ...item, error: String(error) }))
+    } finally { setApprovalBusy(null) }
+  }
+
+  async function attach(blobs: { blob: Blob; name: string }[], draftId = activeIdRef.current) {
+    const draft = draftsRef.current.find((item) => item.id === draftId)
+    if (!draft || addingImageRef.current) return
+    if (draft.attachments.length + blobs.length > 3) { setChatError('每条消息最多添加 3 张图片。'); return }
+    addingImageRef.current = true
+    setAddingImage(true)
+    setChatError('')
+    const added: Attachment[] = []
+    try {
+      for (const { blob, name } of blobs) added.push(await addImage(blob, name))
+      if (!draftsRef.current.some((item) => item.id === draftId)) {
+        await deleteImages(added.map((item) => item.id))
+        return
+      }
+      updateDraft(draftId, (item) => ({ ...item, attachments: [...item.attachments, ...added], updatedAt: Date.now() }))
+    } catch (error) {
+      try { await deleteImages(added.map((item) => item.id)) }
+      catch (cleanup) { setChatError(`添加附件失败：${String(error)}；清理失败：${String(cleanup)}`); return }
+      setChatError(String(error))
+    } finally { addingImageRef.current = false; setAddingImage(false) }
+  }
+
+  async function screenshot() {
+    const draftId = activeIdRef.current
+    try { await attach([{ blob: await captureScreen(), name: '截图' }], draftId) }
+    catch (error) { setChatError(`截图失败：${String(error)}`) }
+  }
+
+  async function removeAttachment(id: string) {
+    const draft = draftsRef.current.find((item) => item.id === activeIdRef.current)
+    if (!draft) return
+    try {
+      await deleteImages([id])
+      updateDraft(draft.id, (item) => ({ ...item, attachments: item.attachments.filter((entry) => entry.id !== id) }))
+    } catch (error) { setChatError(String(error)) }
+  }
+
+  async function stop() {
+    const request = generationRef.current
+    if (!request || stopping) return
+    setStopping(true)
+    try {
+      if (!await stopChat(request.id)) {
+        if (generationRef.current?.id === request.id) setChatError('未能停止回复，请重试。')
+        setStopping(false)
+      }
+    } catch (error) {
+      setChatError(`停止生成失败：${String(error)}`)
+      setStopping(false)
+    }
+  }
+
+  function insertPrompt(text: string) {
+    const input = inputRef.current
+    if (!input) return
+    input.setRangeText(text, input.selectionStart, input.selectionEnd, 'end')
+    updateText(input.value)
+    input.focus()
+  }
+
+  function newChat() {
+    setPage('chat')
+    const existing = draftsRef.current.find((draft) => !draft.text.trim() && !draft.messages.length && !draft.attachments.length)
+    if (existing) {
+      saveDrafts(draftsRef.current, existing.id)
+    } else {
+      const draft = createDraft()
+      saveDrafts([draft, ...draftsRef.current], draft.id)
+    }
+    requestAnimationFrame(() => inputRef.current?.focus())
+  }
+
+  function deleteDraft(id: string, clearCurrent = false) {
+    if (generationRef.current?.draftId === id) return
+    if (clearCurrent && (id !== activeIdRef.current || addingImageRef.current)) return
+    if (!window.confirm(clearCurrent ? '清空当前会话的消息、草稿和附件？此操作无法撤销，其他会话不受影响。' : '删除这条对话？')) return
+    const remaining = draftsRef.current.filter((draft) => draft.id !== id)
+    const removed = draftsRef.current.find((draft) => draft.id === id)
+    if (clearCurrent || remaining.length === 0) {
+      const draft = createDraft()
+      saveDrafts([draft, ...remaining], draft.id)
+      setChatError('')
+      inputRef.current?.focus()
+    } else {
+      saveDrafts(remaining, id === activeIdRef.current ? remaining[0].id : activeIdRef.current)
+    }
+    if (removed) void deleteImages([...removed.attachments, ...removed.messages.flatMap((message) => message.attachments ?? [])].map((item) => item.id)).catch((error: unknown) => setChatError(`清理附件失败：${String(error)}`))
+  }
+
+  return (
+    <div className="app-shell" data-theme={theme}>
+      <aside className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''}`} aria-label="侧边栏">
+        <div className="brand">
+          {!sidebarCollapsed && <><div className="brand-mark"><Sparkles size={19} strokeWidth={2} /></div><div className="brand-text"><strong>Lite 助手</strong></div></>}
+          <button className="sidebar-toggle icon-button" aria-label={sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'} title={sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'} aria-expanded={!sidebarCollapsed} aria-controls="sidebar-navigation" onClick={() => setSidebarCollapsed(!sidebarCollapsed)}>
+            {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
+          </button>
+        </div>
+
+        <button className="new-chat" aria-label="新建对话" title={sidebarCollapsed ? '新建对话' : undefined} onClick={newChat}>
+          <Plus size={18} /><span>新建对话</span>
+        </button>
+
+        <nav className="main-nav" id="sidebar-navigation" aria-label="工作空间">
+          <div className="nav-group" role="group" aria-labelledby="workspace-heading">
+            <div className="nav-heading" id="workspace-heading">工作空间</div>
+            <button className={`nav-item ${page === 'chat' ? 'active' : ''}`} aria-label="对话" title={sidebarCollapsed ? '对话' : undefined} aria-current={page === 'chat' ? 'page' : undefined} onClick={() => setPage('chat')}>
+              <MessageCircle size={18} /><span>对话</span>
+            </button>
+          </div>
+          <div className="nav-group" role="group" aria-labelledby="management-heading">
+            <div className="nav-heading" id="management-heading">管理</div>
+            {([
+              { id: 'models', label: '模型管理', icon: Boxes },
+              { id: 'settings', label: '设置', icon: Settings2 },
+              { id: 'console', label: '运行控制台', icon: TerminalSquare },
+            ] as const).map(({ id, label, icon: Icon }) => (
+              <button key={id} className={`nav-item ${page === id ? 'active' : ''}`} aria-label={label} title={sidebarCollapsed ? label : undefined} aria-current={page === id ? 'page' : undefined} onClick={() => setPage(id)}>
+                <Icon size={18} /><span>{label}</span>
+              </button>
+            ))}
+          </div>
+        </nav>
+
+        {sidebarCollapsed
+          ? <button className="history-expand icon-button" aria-label="展开最近对话" title="展开最近对话" onClick={() => setSidebarCollapsed(false)}><History size={18} /></button>
+          : <div className="history-heading"><span>最近对话</span></div>}
+        <div className="history-list" hidden={sidebarCollapsed}>
+          {recent.map((draft) => (
+            <div className={`history-item ${draft.id === activeId ? 'selected' : ''}`} key={draft.id}>
+              <button
+                className="history-select"
+                aria-current={draft.id === activeId ? 'true' : undefined}
+                title={draftTitle(draft)}
+                onClick={() => { saveDrafts(drafts, draft.id); setPage('chat') }}
+              >
+                <MessageCircle size={15} />
+                <span>{draftTitle(draft)}</span>
+              </button>
+              <button className="history-delete icon-button" disabled={generation?.draftId === draft.id} aria-label={`删除对话：${draftTitle(draft).slice(0, 30)}`} onClick={() => deleteDraft(draft.id)}>
+                <Trash2 size={15} />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <div className="sidebar-bottom">
+          {sidebarCollapsed
+            ? <button className={`collapsed-status ${connection ? 'connected' : ''}`} onClick={() => setPage('models')} aria-label={loadingModelPath ? '模型加载中，打开模型管理' : connecting ? '处理中，打开模型管理' : connection ? '模型已连接，打开模型管理' : '模型未连接，打开模型管理'} title={loadingModelPath ? '模型加载中' : connecting ? '处理中' : connection ? '模型已连接' : '模型未连接'}><span className="status-dot" /></button>
+            : <div className={`local-status ${connection ? 'connected' : ''}`}><span className="status-dot" />{loadingModelPath ? '模型加载中' : connecting ? '处理中' : connection ? '模型已连接' : '模型未连接'}<button onClick={() => setPage('models')}>{connection ? '管理' : '连接'}</button></div>}
+        </div>
+      </aside>
+
+      <main className="main-panel" hidden={page !== 'chat'}>
+        <header className="topbar">
+          <div className="topbar-content content-frame">
+            <div className="page-title" title={title}><MessageCircle size={16} /><span>{title}</span></div>
+            <button className="text-button clear-chat" disabled={!active || (!active.messages.length && !active.text && !active.attachments.length) || generation?.draftId === activeId || addingImage} onClick={() => deleteDraft(activeId, true)}>
+              <Trash2 size={14} />清空会话
+            </button>
+            <div className={`engine-status ${connection ? 'connected' : ''}`}><span className="engine-dot" />{loadingModelPath ? '模型加载中' : connecting ? '处理中' : connection ? '模型已连接' : '模型未连接'}</div>
+          </div>
+        </header>
+
+        <div className="conversation page-scroll">
+          {!active?.messages.length ? <div className="welcome-scroll content-frame">
+            <div className="welcome">
+              <div className="welcome-icon"><Sparkles size={25} strokeWidth={1.7} /></div>
+              <h1>今天想聊点什么？</h1>
+              <p>从一个问题开始，慢慢找到答案。</p>
+              <div className="suggestions">
+                {prompts.map(({ icon: Icon, label, text }) => (
+                  <button key={label} className="suggestion" onClick={() => insertPrompt(text)}>
+                    <Icon size={18} strokeWidth={1.7} />
+                    <span>{label}</span>
+                    <span className="suggestion-arrow" aria-hidden="true">↗</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div> : <div
+            className="messages-scroll"
+            ref={messagesRef}
+            onScroll={(event) => {
+              const element = event.currentTarget
+              followMessages.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48
+            }}
+          >
+            <div className="content-frame message-list" aria-live="polite">
+              {active.messages.map((message) => <article key={message.id} className={`chat-message ${message.role}`}>
+                <div className="message-author">{message.role === 'user' ? '你' : 'Lite 助手'}</div>
+                {!!message.attachments?.length && <div className="message-images">{message.attachments.map((item) => images[item.id] && <img key={item.id} src={images[item.id]} alt={item.name} />)}</div>}
+                <div className="message-content">{message.role === 'assistant' && message.content
+                  ? <Markdown remarkPlugins={[remarkGfm]} components={{ table: ({ children, ...props }) => <div className="markdown-table"><table {...props}>{children}</table></div>, img: ({ alt }) => <span>{alt ? `[图片：${alt}]` : '[图片]'}</span> }}>{message.content}</Markdown>
+                  : message.content || (message.status === 'streaming' ? '正在等待回复…' : '')}</div>
+                {!!message.steps?.length && <div className="agent-steps">{message.steps.map((step) => <section className="agent-step" key={step.id}>
+                  <strong>{step.kind === 'command' ? '命令执行' : '网页搜索'} · {({ pending: '等待审批', running: '执行中', completed: '已完成', failed: '执行失败', rejected: '已拒绝', interrupted: '已中断' } as const)[step.status]}</strong>
+                  <pre>{step.details}</pre>
+                  {step.result && <details><summary>查看工具结果</summary><pre>{step.result}</pre></details>}
+                  {step.error && <p className="message-error" role="alert">{step.error}</p>}
+                  {step.status === 'pending' && <div className="agent-actions"><button className="secondary-button" disabled={!!approvalBusy} onClick={() => void decideApproval(step, false)}>拒绝</button><button className="primary-button" disabled={!!approvalBusy} onClick={() => void decideApproval(step, true)}>允许一次</button></div>}
+                </section>)}</div>}
+                {message.status === 'stopped' && <div className="message-notice">已停止</div>}
+                {message.status === 'error' && <div className="message-error" role="alert">{message.error}</div>}
+              </article>)}
+            </div>
+          </div>}
+
+          <div className="composer-wrap content-frame">
+            {storageError && <div className="storage-error" role="alert">{storageError}</div>}
+            {settingsError && <div className="storage-error" role="alert">{settingsError}</div>}
+            {chatError && <div className="storage-error" role="alert">{chatError}</div>}
+            {connectionError && <div className="storage-error" role="alert">{connectionError}</div>}
+            {loadingModelPath && <div className="runtime-loading" role="status"><LoaderCircle className="loading-icon" size={15} /><span title={loadingModelPath}>正在加载模型：{loadingModelName}，请稍候…</span></div>}
+            {generation && generation.draftId !== activeId && <div className="generation-notice">其他对话正在生成回复</div>}
+            <div className="composer">
+              {!!active?.attachments.length && <div className="composer-attachments">{active.attachments.map((item) => <div className="attachment-preview" key={item.id}>
+                {images[item.id] && <img src={images[item.id]} alt={item.name} />}
+                <button aria-label={`移除${item.name}`} onClick={() => void removeAttachment(item.id)}><X size={12} /></button>
+              </div>)}</div>}
+              <textarea
+                ref={inputRef}
+                value={active?.text ?? ''}
+                onChange={(event) => updateText(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && connection && !generationRef.current) {
+                    event.preventDefault()
+                    void submit()
+                  }
+                }}
+                placeholder="输入你的问题..."
+                aria-label="输入你的问题"
+                rows={2}
+              />
+              <div className="composer-footer">
+                <div className="composer-tools">
+                  <details
+                    className="model-picker"
+                    ref={modelPickerRef}
+                    onBlur={(event) => {
+                      if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false
+                    }}
+                    onKeyDown={(event) => {
+                      if (event.key === 'Escape' && event.currentTarget.open) {
+                        event.currentTarget.open = false
+                        event.currentTarget.querySelector('summary')?.focus()
+                      }
+                    }}
+                  >
+                    <summary title={loadingModelPath ?? connection?.model}><Boxes size={15} /><span>{loadingModelPath ? '模型加载中…' : connection?.model ?? '选择模型'}</span><ChevronDown size={14} /></summary>
+                    <div className="model-menu">
+                      <div className="model-menu-title">本地模型</div>
+                      {!models.length && <div className="model-menu-empty">{desktopAvailable ? '尚未发现本地模型' : '请在桌面程序中使用本地模型'}</div>}
+                      {models.map((model) => <button key={model.path} disabled={connecting || !!generation} title={displayPath(model.path)} onClick={() => {
+                        if (connection && !window.confirm('启动所选模型？本应用启动的模型将被停止；外部服务不会被停止。')) return
+                        if (modelPickerRef.current) modelPickerRef.current.open = false
+                        void start(model.path, { ...settings, projectorPath: projectorForModel(model, settings) })
+                      }}>{model.name}</button>)}
+                      <button onClick={() => { if (modelPickerRef.current) modelPickerRef.current.open = false; setPage('models') }}>管理模型与下载 <span>→</span></button>
+                    </div>
+                  </details>
+                  <span className="composer-divider" aria-hidden="true" />
+                  <button className={`composer-tool agent-toggle ${agentEnabled ? 'active' : ''}`} disabled={!!generation} aria-label="Agent 模式" aria-pressed={agentEnabled} title="Agent 模式：工具使用前逐次审批" onClick={() => setAgentEnabled(!agentEnabled)}><Bot size={16} /><span>Agent</span></button>
+                  <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void attach(files.map((file) => ({ blob: file, name: file.name }))) }} />
+                  <button className="composer-tool" disabled={addingImage} aria-label="添加图片" title="添加图片" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
+                  <button className="composer-tool" disabled={addingImage} aria-label="截图" title="选择屏幕或窗口并截图" onClick={() => void screenshot()}><Scan size={16} /></button>
+                </div>
+                {generation
+                  ? <button className="send-button stopping-button" disabled={stopping} aria-label="停止生成" title="停止生成" onClick={() => void stop()}><Square size={13} fill="currentColor" /></button>
+                  : <button className="send-button" disabled={!connection || addingImage || (!active?.text.trim() && !active?.attachments.length)} aria-label={connection ? '发送' : '模型未连接，无法发送'} title={connection ? '发送' : '模型未连接'} onClick={() => void submit()}><ArrowUp size={16} /></button>}
+              </div>
+            </div>
+          </div>
+        </div>
+      </main>
+      <ModelsPage hidden={page !== 'models'} onNetwork={() => { setSettingsSection('network'); setPage('settings') }} connection={connection} port={port} onPort={setPort} onConnect={() => void connect()} connecting={connecting} loadingModelPath={loadingModelPath} blocked={!!generation} connectionError={connectionError || settingsError} desktop={desktopAvailable} settings={settings} models={models} modelsError={modelsError} onSaveSettings={saveSettings} onRefresh={() => void refreshModels()} onStart={(next) => void start(next.modelPath, next)} onStop={() => void stopRuntime()} />
+      <ConsolePage hidden={page !== 'console'} connected={!!connection} />
+      <SettingsPage hidden={page !== 'settings'} section={settingsSection} onSection={setSettingsSection} theme={theme} onTheme={changeTheme} connection={connection} settings={settings} activeSettings={activeSettings} onSave={saveSettings} busy={connecting || !!generation} onRestart={() => { if (window.confirm('重启由本应用管理的模型？')) void start() }} />
+    </div>
+  )
+}
+
+export default App

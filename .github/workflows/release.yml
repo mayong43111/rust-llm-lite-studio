@@ -39,15 +39,26 @@ jobs:
         with:
           ref: refs/tags/${{ env.RELEASE_TAG }}
           persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 24
+      - name: Install and check frontend
+        working-directory: frontend
+        run: |
+          npm ci --no-audit --no-fund
+          npm run lint
+          npm run build
       - name: Check version and test native build
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
-          rustup toolchain install stable-${{ matrix.target }} --profile minimal
-          rustup default stable-${{ matrix.target }}
+          rustup show active-toolchain
           $manifest = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
           if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$' -or "v$($manifest.packages[0].version)" -cne $env:RELEASE_TAG) {
             throw 'Release tag must match the version in Cargo.toml'
+          }
+          foreach ($file in 'frontend/package.json','frontend/src-tauri/tauri.conf.json') {
+            if ("v$((Get-Content $file -Raw | ConvertFrom-Json).version)" -cne $env:RELEASE_TAG) { throw "Version mismatch in $file" }
           }
           cargo test --locked --release --target ${{ matrix.target }}
       - name: Package portable Windows app
@@ -88,6 +99,6 @@ jobs:
           sha256sum "${packages[@]}" > SHA256SUMS.txt
           gh release create "$RELEASE_TAG" "${packages[@]}" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --title "Qwen 轻助手 $RELEASE_TAG · Windows ARM64 / AMD64" \
-            --notes 'Windows 骁龙设备下载 arm64.zip，Intel / AMD 设备下载 x64.zip。完整解压后运行 qwen-lite.exe。首次启动可自动安装缺少的组件并下载 Qwen3 8B（4.61 GB），也可选择已有 GGUF 模型。' \
+            --title "Lite 助手 $RELEASE_TAG · Windows ARM64 / AMD64" \
+            --notes 'Windows 骁龙设备下载 arm64.zip，Intel / AMD 设备下载 x64.zip。完整解压后运行 qwen-lite.exe，需 WebView2。新版采用 Tauri，支持本地问答、清空当前会话、截图和模型管理。请在模型管理中配置 llama-server 和 GGUF，旧版会话与设置不会自动迁移。Agent 默认关闭，搜索及 PowerShell 命令逐次审批；命令以当前用户权限运行，无沙箱。' \
             --generate-notes

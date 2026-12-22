@@ -1,4 +1,8 @@
 /target/
+/build.log
+/frontend/node_modules/
+/frontend/dist/
+/frontend/src-tauri/gen/
 settings*.json
 settings*.json.tmp
 sessions*.json

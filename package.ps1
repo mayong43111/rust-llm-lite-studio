@@ -13,11 +13,19 @@ try {
             Where-Object { (Test-Path "$_\msvcp140.dll") -and (Test-Path "$_\vcruntime140.dll") } |
             Sort-Object FullName -Descending | Select-Object -First 1
         if (!$crt) { throw "Missing MSVC app-local redistributables for $arch under $RedistRoot" }
-        cargo build --release --locked --target $target | Out-Host
-        if ($LASTEXITCODE) { throw "Build failed for $target" }
+        Push-Location .\frontend
+        try {
+            npm run tauri build -- --no-bundle --target $target -- --locked | Out-Host
+            if ($LASTEXITCODE) { throw "Build failed for $target" }
+        } finally {
+            Pop-Location
+        }
+        $portable = Join-Path $output.FullName $arch
+        New-Item -Force -ItemType Directory -Path $portable | Out-Null
+        Copy-Item ".\target\$target\release\lite-assistant.exe" "$portable\qwen-lite.exe" -Force
         $archive = Join-Path $output.FullName "rust-llm-lite-studio-windows-$arch.zip"
         Compress-Archive -Force -DestinationPath $archive -Path @(
-            ".\target\$target\release\qwen-lite.exe", "$crt\*.dll", '.\LICENSE', '.\README.md'
+            "$portable\qwen-lite.exe", "$crt\*.dll", '.\LICENSE', '.\README.md', '.\frontend\src-tauri\LICENSE-legacy-models'
         )
         $digest = (Get-FileHash $archive -Algorithm SHA256).Hash.ToLowerInvariant()
         "$digest  $(Split-Path $archive -Leaf)"
