@@ -1,4 +1,5 @@
 use super::*;
+use crate::hub::{Network, ProxyMode, Route};
 use anyhow::{Context as _, Result};
 use gpui_kit::component::slider::{Slider, SliderEvent, SliderState};
 
@@ -71,6 +72,9 @@ pub(super) struct Fields {
     path: Entity<InputState>,
     directory: Entity<InputState>,
     download: Entity<InputState>,
+    mirrors: Entity<InputState>,
+    route: Route,
+    proxy_mode: ProxyMode,
     search: Entity<InputState>,
     temperature: Parameter,
     top_p: Parameter,
@@ -111,13 +115,28 @@ impl Fields {
             path: field(&s.model_path, "选择或填写已有 GGUF 的完整路径", w, cx),
             directory,
             download: field(&s.download_proxy, "留空直连", w, cx),
+            mirrors: field(
+                &s.network.mirrors.join("; "),
+                "https://…  多个地址用分号分隔",
+                w,
+                cx,
+            ),
+            route: s.network.route,
+            proxy_mode: s.network.proxy_mode,
             search: field(&s.proxy, "留空直连", w, cx),
             temperature: Parameter::new(s.temperature, 0., 2., 0.01, w, cx),
             top_p: Parameter::new(s.top_p, 0.01, 1., 0.01, w, cx),
-            limit: Parameter::new(s.max_tokens as f32, 64., 4096., 1., w, cx),
-            context: Parameter::new(s.context as f32, 4096., 32768., 1024., w, cx),
-            threads: Parameter::new(s.threads as f32, 1., 12., 1., w, cx),
-            layers: Parameter::new(s.gpu_layers as f32, 0., 99., 1., w, cx),
+            limit: Parameter::new(s.max_tokens as f32, 64., 65536., 1., w, cx),
+            context: Parameter::new(s.context as f32, 4096., 1048576., 1024., w, cx),
+            threads: Parameter::new(
+                s.threads as f32,
+                1.,
+                Settings::thread_limit() as f32,
+                1.,
+                w,
+                cx,
+            ),
+            layers: Parameter::new(s.gpu_layers as f32, 0., 999., 1., w, cx),
         }
     }
     pub(super) fn directories(&self, saved: &Settings, cx: &App) -> Settings {
@@ -135,6 +154,16 @@ impl Fields {
     fn read(&self, cx: &App) -> Result<Settings> {
         let value = |field: &Entity<InputState>| field.read(cx).value().trim().to_owned();
         let mut s = Settings {
+            network: Network {
+                route: self.route,
+                proxy_mode: self.proxy_mode,
+                mirrors: value(&self.mirrors)
+                    .split([';', '；'])
+                    .map(|v| v.trim().trim_end_matches('/'))
+                    .filter(|v| !v.is_empty())
+                    .map(String::from)
+                    .collect(),
+            },
             model_id: self.model_id,
             backend: self.backend,
             model_path: value(&self.path),
@@ -176,7 +205,12 @@ fn entry(title: &'static str, input: &Entity<InputState>) -> Div {
     )
 }
 
-fn browse_path(input: &Entity<InputState>, directory: bool, window: &mut Window, cx: &mut App) {
+pub(super) fn browse_path(
+    input: &Entity<InputState>,
+    directory: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let input = input.downgrade();
     let dialog = rfd::AsyncFileDialog::new().set_parent(window);
     window
@@ -295,11 +329,13 @@ impl Studio {
             s.model_path.clear();
         } else if let Some(path) = local {
             s.model_path = path.display().to_string();
-            if let Some(id) = Model::ALL.into_iter().find(|id| {
-                path.file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case(id.weight().file))
-                    && s.preset_path(*id).is_ok_and(|p| p == path)
-            }) {
+            if self.hub.library.find(path).is_none()
+                && let Some(id) = Model::ALL.into_iter().find(|id| {
+                    path.file_name()
+                        .is_some_and(|name| name.eq_ignore_ascii_case(id.weight().file))
+                        && s.preset_path(*id).is_ok_and(|p| p == path)
+                })
+            {
                 s.model_id = id;
                 s.model_path.clear();
             }
@@ -324,7 +360,13 @@ impl Studio {
         let missing = !path.exists();
         let install = self.setup;
         let mut detail = if missing {
-            format!("将下载并校验 {}。", s.model_id.description())
+            format!(
+                "将下载并校验 {}。\n{}",
+                s.model_id.description(),
+                crate::hub::precision(s.model_id.weight().file)
+                    .as_deref()
+                    .unwrap_or(crate::hub::QUANT_GUIDE)
+            )
         } else {
             "将加载本地权重。".into()
         };
@@ -363,6 +405,9 @@ impl Studio {
         let Some(info) = &self.runtime else {
             return Ok(None);
         };
+        if self.hub.library.overrides_vision(Path::new(&info.model)) {
+            return Ok(None);
+        }
         let mut s = self.saved.clone();
         s.model_path.clone_from(&info.model);
         s.vision_component()
@@ -382,9 +427,10 @@ impl Studio {
                         "校验并加载本地组件".to_owned()
                     } else {
                         format!(
-                            "下载并校验 {}（约 {} MB）",
+                            "下载并校验 {}（约 {} MB）\n{}",
                             weight.label,
-                            weight.size / 1_000_000
+                            weight.size / 1_000_000,
+                            crate::hub::precision(weight.file).unwrap_or_default()
                         )
                     };
                     this.confirm_job(
@@ -558,51 +604,60 @@ impl Studio {
             )
     }
     pub(super) fn models(&self, cx: &mut Context<Self>) -> Div {
-        let mut content =
-            col()
-                .w_full()
-                .max_w(px(862.))
-                .mx_auto()
-                .p_6()
-                .gap_3()
-                .child(strong().text_2xl().child(if self.setup {
-                    "准备本地模型"
-                } else {
-                    "模型管理"
-                }))
-                .child(note().child(
-                    "可在下方指定 GGUF 文件与下载位置。下载代理请在「设置 → 网络代理」中配置。",
-                ))
-                .child(
-                    row()
-                        .py_1()
-                        .child(
-                            button("all", true)
-                                .label("全部模型")
-                                .selected(!self.local_only)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.local_only = false;
-                                    cx.notify();
-                                })),
-                        )
-                        .child(
-                            button("installed", true)
-                                .label("已安装")
-                                .selected(self.local_only)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.local_only = true;
-                                    this.scan(cx);
-                                    cx.notify();
-                                })),
-                        )
-                        .child(div().flex_1())
-                        .child(button("refresh", true).ghost().label("刷新").on_click(
-                            cx.listener(|this, _, _, cx| {
+        let mut content = col()
+            .w_full()
+            .max_w(px(862.))
+            .mx_auto()
+            .p_6()
+            .gap_3()
+            .child(strong().text_2xl().child(if self.setup {
+                "准备本地模型"
+            } else {
+                "模型管理"
+            }))
+            .child(self.catalog_tabs(cx))
+            .child(note().child("内置模型仅作推荐。搜索其他规模或量化版本，请打开「发现模型」。"))
+            .child(
+                row()
+                    .py_1()
+                    .child(
+                        button("all", true)
+                            .label("全部模型")
+                            .selected(!self.local_only)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.local_only = false;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        button("installed", true)
+                            .label("已安装")
+                            .selected(self.local_only)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.local_only = true;
                                 this.scan(cx);
                                 cx.notify();
-                            }),
-                        )),
-                );
+                            })),
+                    )
+                    .child(div().flex_1())
+                    .when(!self.hub.library.hidden.is_empty(), |el| {
+                        el.child(
+                            button("restore-hidden", self.idle())
+                                .small()
+                                .label(format!("恢复隐藏 ({})", self.hub.library.hidden.len()))
+                                .on_click(cx.listener(|this, _, _, cx| this.restore_hidden(cx))),
+                        )
+                    })
+                    .child(
+                        button("refresh", true)
+                            .ghost()
+                            .label("刷新")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.scan(cx);
+                                cx.notify();
+                            })),
+                    ),
+            );
         let mut selected = self.fields.directories(&self.saved, cx);
         selected.model_path.clear();
         let mut entries = vec![];
@@ -625,17 +680,26 @@ impl Studio {
         }
         let mut count = 0;
         for (i, (id, path)) in entries.into_iter().enumerate() {
+            if self.hub.library.hidden(&path) {
+                continue;
+            }
             let available = path.is_file() && !path.with_extension("gguf.aria2").exists();
             if self.local_only && !available {
                 continue;
             }
             count += 1;
-            let active = self
-                .runtime
-                .as_ref()
-                .is_some_and(|r| Path::new(&r.model) == path);
-            let name = id
-                .map(|id| id.weight().label.to_owned())
+            let active = self.runtime.as_ref().is_some_and(|r| {
+                Path::new(&r.model)
+                    .as_os_str()
+                    .eq_ignore_ascii_case(path.as_os_str())
+            });
+            let name = self
+                .hub
+                .library
+                .profile(&path)
+                .map(|p| p.name.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| id.map(|id| id.weight().label.to_owned()))
                 .unwrap_or_else(|| stem(&path));
             let details = if available {
                 path.display().to_string()
@@ -650,7 +714,13 @@ impl Studio {
             };
             let mut target = selected.clone();
             target.model_path = path.display().to_string();
-            let vision = target.vision_component().is_ok_and(|p| p.is_some());
+            let vision = if self.hub.library.overrides_vision(&path) {
+                self.hub.library.projector(&path).is_some()
+            } else {
+                target.vision_component().is_ok_and(|p| p.is_some())
+            };
+            let edit = path.clone();
+            let remove = path.clone();
             let action = if active {
                 "对话"
             } else if !available {
@@ -684,13 +754,43 @@ impl Studio {
                             .flex_1()
                             .gap_1()
                             .child(strong().truncate().child(name))
-                            .child(note().truncate().child(details)),
+                            .child(note().truncate().child(details))
+                            .when(available, |el| {
+                                el.child(
+                                    row()
+                                        .flex_wrap()
+                                        .child(
+                                            button(("profile", i), self.idle())
+                                                .small()
+                                                .ghost()
+                                                .label("配置")
+                                                .tooltip("模型配置 · 视觉组件")
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.edit_profile(edit.clone(), w, cx)
+                                                })),
+                                        )
+                                        .child(
+                                            button(("remove-model", i), self.idle() && !active)
+                                                .small()
+                                                .ghost()
+                                                .label("移除…")
+                                                .tooltip(if active {
+                                                    "请先切换模型"
+                                                } else {
+                                                    "删除应用下载的模型，外部文件仅隐藏"
+                                                })
+                                                .on_click(cx.listener(move |this, _, w, cx| {
+                                                    this.remove_model(&remove, w, cx)
+                                                })),
+                                        ),
+                                )
+                            }),
                     )
                     .child(badge(
                         if active && self.vision() {
                             "图文已启用"
                         } else if vision {
-                            "支持图片"
+                            "图文候选"
                         } else {
                             "文本"
                         },
@@ -821,7 +921,7 @@ impl Studio {
         for (section, title) in [
             (Section::Runtime, "运行信息"),
             (Section::Inference, "推理与引擎"),
-            (Section::Network, "网络代理"),
+            (Section::Network, "网络与镜像"),
         ] {
             tabs = tabs.child(
                 button(title, true)
@@ -871,8 +971,17 @@ impl Studio {
                         .child(strong().child("网络代理"))
                         .child(note().child("留空直连，不读取系统代理。支持 HTTP(S)。"))
                         .child(entry("网页搜索", &f.search))
-                        .child(entry("模型下载", &f.download)),
+                        .child(entry("模型代理", &f.download))
+                        .child(note().child("策略只影响模型仓库。仅元数据：搜索和清单走代理，文件直连。自动模式允许直连和代理。"))
+                        .child(row().flex_wrap().children([(ProxyMode::Direct,"全部直连"),(ProxyMode::Metadata,"仅元数据"),(ProxyMode::All,"全部使用代理"),(ProxyMode::Auto,"自动尝试")].map(|(mode,label)|button(label,true).small().label(label).selected(f.proxy_mode==mode).on_click(cx.listener(move|this,_,_,cx|{this.fields.proxy_mode=mode;cx.notify();}))))),
                 )
+                .child(card().child(strong().child("Hugging Face 镜像"))
+                    .child(note().child("自动：官方、HF-Mirror 和自定义镜像。仅镜像：不访问官方 API。ModelScope 使用独立站点。"))
+                    .child(row().flex_wrap().children([(Route::Auto,"自动选择"),(Route::Official,"仅官方"),(Route::Mirrors,"仅镜像"),(Route::Custom,"仅自定义")].map(|(route,label)|button(label,true).small().label(label).selected(f.route==route).on_click(cx.listener(move|this,_,_,cx|{this.fields.route=route;cx.notify();})))))
+                    .child(entry("自定义镜像",&f.mirrors))
+                    .child(row().child(button("test-routes",!self.hub.testing).label(if self.hub.testing{"测试中…"}else{"测试全部线路"}).on_click(cx.listener(|this,_,_,cx|{if let Some(s)=this.config(cx){this.test_routes(s,cx);}})))
+                        .child(note().flex_1().child("检测搜索、清单和下载，每条下载线路读取 512 KiB。")))
+                    .when_some(self.hub.test_result.clone(),|el,msg|el.child(note().child(msg))))
             });
         let idle = self.idle();
         col()
@@ -933,8 +1042,11 @@ impl Studio {
                                         && s.model().is_ok_and(|p| !p.exists())
                                     {
                                         detail.push_str(&format!(
-                                            "\n需先下载 {}",
-                                            s.model_id.description()
+                                            "\n需先下载 {}\n{}",
+                                            s.model_id.description(),
+                                            crate::hub::precision(s.model_id.weight().file)
+                                                .as_deref()
+                                                .unwrap_or(crate::hub::QUANT_GUIDE)
                                         ));
                                     }
                                     this.confirm_job(

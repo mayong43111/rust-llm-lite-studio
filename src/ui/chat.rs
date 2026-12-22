@@ -432,17 +432,29 @@ impl Studio {
         )
     }
     fn model_picker(&self, cx: &Context<Self>) -> impl IntoElement {
+        let display = |p: &Path| {
+            self.hub
+                .library
+                .profile(p)
+                .map(|profile| profile.name.clone())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| stem(p))
+        };
         let active = self.runtime.as_ref().map(|r| PathBuf::from(&r.model));
         let name = active
             .as_deref()
-            .map(stem)
+            .map(display)
             .unwrap_or_else(|| "选择模型".into());
         let short = if name.chars().count() > 22 {
             format!("{}…", name.chars().take(21).collect::<String>())
         } else {
             name.clone()
         };
-        let paths = self.installed.clone();
+        let paths: Vec<_> = self
+            .installed
+            .iter()
+            .map(|p| (p.clone(), display(p)))
+            .collect();
         let view = cx.weak_entity();
         popover::Popover::new("model-picker")
             .anchor(Anchor::BottomLeft)
@@ -460,7 +472,7 @@ impl Studio {
                 if paths.is_empty() {
                     list = list.child(note().p_2().child("尚未发现本地模型"));
                 }
-                for (i, path) in paths.iter().enumerate() {
+                for (i, (path, label)) in paths.iter().enumerate() {
                     let selected = Some(path) == active.as_ref();
                     let path = path.clone();
                     let view = view.clone();
@@ -483,7 +495,7 @@ impl Studio {
                                             .truncate()
                                             .text_size(px(14.))
                                             .text_color(rgb(if selected { JADE } else { INK }))
-                                            .child(stem(&path)),
+                                            .child(label.clone()),
                                     )
                                     .child(note().truncate().child(
                                         path.parent().unwrap_or(&path).display().to_string(),

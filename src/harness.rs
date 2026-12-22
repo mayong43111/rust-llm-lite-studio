@@ -96,6 +96,7 @@ impl Agent {
             Job::EnableVision => {
                 self.active.check_model()?;
                 let mut settings = self.active.clone();
+                settings.network.clone_from(&self.settings.network);
                 settings
                     .download_proxy
                     .clone_from(&self.settings.download_proxy);
@@ -110,12 +111,20 @@ impl Agent {
                 let io = agent::TurnIo::new(stop)?;
                 let mut settings = self.settings.clone();
                 settings.model_path.clone_from(&self.active.model_path);
+                let no_tools = crate::hub::Library::load()?
+                    .profile(&settings.model()?)
+                    .is_some_and(|p| p.no_tools);
                 let result = run_turn(
                     messages,
                     |messages, remaining| {
-                        agent::auto(&io, messages, remaining, &settings, port, |s, rate| {
-                            emit(Update::Delta(s.into(), rate))
-                        })
+                        agent::auto(
+                            &io,
+                            messages,
+                            if no_tools { 0 } else { remaining },
+                            &settings,
+                            port,
+                            |s, rate| emit(Update::Delta(s.into(), rate)),
+                        )
                         .context("智能助手请求失败")
                     },
                     |queries| agent::search_all(&io, &self.settings.proxy, queries),

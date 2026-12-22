@@ -3,6 +3,7 @@ mod agent;
 mod attachment;
 mod console;
 mod harness;
+mod hub;
 mod install;
 mod sessions;
 mod settings;

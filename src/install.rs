@@ -1,4 +1,7 @@
-use crate::settings::{Backend, Settings, Weight, base};
+use crate::{
+    hub::{self, Plan, Provider},
+    settings::{Backend, Settings, Weight, base},
+};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{
     Proxy, StatusCode,
@@ -6,6 +9,7 @@ use reqwest::{
     header::{CONTENT_RANGE, RANGE},
 };
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     env,
     fs::{self, File, OpenOptions},
@@ -111,7 +115,7 @@ pub fn powershell() -> Result<PathBuf> {
     Ok(base()?.join(pkg.directory).join(pkg.file))
 }
 
-fn client(proxy: &str) -> Result<Client> {
+pub(crate) fn client(proxy: &str) -> Result<Client> {
     let mut builder = Client::builder()
         .https_only(true)
         .no_proxy()
@@ -124,11 +128,12 @@ fn client(proxy: &str) -> Result<Client> {
     Ok(builder.build()?)
 }
 
-fn probe(client: &Client, url: &str, size: u64) -> Result<f64> {
+pub(crate) fn probe(client: &Client, url: &str, size: u64) -> Result<f64> {
+    let sample_size = SAMPLE.min(size);
     let start = Instant::now();
     let mut response = client
         .get(url)
-        .header(RANGE, format!("bytes=0-{}", SAMPLE - 1))
+        .header(RANGE, format!("bytes=0-{}", sample_size - 1))
         .timeout(Duration::from_secs(16))
         .send()?
         .error_for_status()?;
@@ -137,35 +142,51 @@ fn probe(client: &Client, url: &str, size: u64) -> Result<f64> {
             && response
                 .headers()
                 .get(CONTENT_RANGE)
-                .is_some_and(|v| v == format!("bytes 0-{}/{size}", SAMPLE - 1).as_str()),
+                .is_some_and(|v| v == format!("bytes 0-{}/{size}", sample_size - 1).as_str()),
         "服务器未返回正确的模型区间"
     );
-    let mut sample = vec![0; SAMPLE as usize];
+    let mut sample = vec![0; sample_size as usize];
     response.read_exact(&mut sample)?;
     ensure!(sample.starts_with(b"GGUF"), "无效的 GGUF 数据");
-    Ok(SAMPLE as f64 / start.elapsed().as_secs_f64() / MIB as f64)
+    Ok(sample_size as f64 / start.elapsed().as_secs_f64() / MIB as f64)
 }
 
-fn mirrors(client: &Client, weight: &Weight, report: &Report) -> Result<Vec<String>> {
-    report("正在并行测速：Hugging Face / HF-Mirror".into());
-    let urls = ["huggingface.co", "hf-mirror.com"].map(|host| {
-        format!(
-            "https://{host}/{}/resolve/{}/{}",
-            weight.repo, weight.revision, weight.file
-        )
-    });
+fn mirrors(
+    settings: &Settings,
+    provider: Provider,
+    repo: &str,
+    revision: &str,
+    file: &hub::File,
+    report: &Report,
+) -> Result<Vec<(Client, String)>> {
+    report("正在并行测速…".into());
+    let mut routes = vec![];
+    for proxy in settings.network.proxies(&settings.download_proxy, false) {
+        let client = client(proxy)?;
+        for host in settings.network.hosts(provider) {
+            let url = hub::download_url(host, provider, repo, revision, &file.name)?;
+            routes.push((
+                client.clone(),
+                url,
+                format!(
+                    "{host} · {}",
+                    if proxy.is_empty() { "直连" } else { "代理" }
+                ),
+            ));
+        }
+    }
     let mut ranked = vec![];
     let mut notes = vec![];
     std::thread::scope(|scope| -> Result<()> {
-        let tasks = urls
-            .each_ref()
-            .map(|url| scope.spawn(|| probe(client, url, weight.size)));
-        for (url, task) in urls.iter().zip(tasks) {
-            let host = reqwest::Url::parse(url)?.host_str().unwrap().to_owned();
+        let tasks: Vec<_> = routes
+            .iter()
+            .map(|(client, url, _)| scope.spawn(|| probe(client, url, file.size)))
+            .collect();
+        for ((client, url, host), task) in routes.iter().zip(tasks) {
             match task.join().map_err(|_| anyhow::anyhow!("测速线程退出"))? {
                 Ok(speed) => {
                     notes.push(format!("{host} {speed:.2} MiB/s"));
-                    ranked.push((speed, url.clone()));
+                    ranked.push((speed, (client.clone(), url.clone())));
                 }
                 Err(e) => notes.push(format!("{host} 测速失败：{e:#}")),
             }
@@ -202,8 +223,32 @@ fn download(
     hash: &str,
     report: &Report,
 ) -> Result<()> {
+    transfer(
+        client,
+        url,
+        dest,
+        size,
+        hash,
+        report,
+        &AtomicBool::new(false),
+    )
+}
+fn transfer(
+    client: &Client,
+    url: &str,
+    dest: &Path,
+    size: u64,
+    hash: &str,
+    report: &Report,
+    stop: &AtomicBool,
+) -> Result<()> {
     let part = dest.with_extension("part");
-    let mut file = OpenOptions::new().create(true).append(true).open(&part)?;
+    use std::os::windows::fs::OpenOptionsExt;
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .share_mode(0)
+        .open(&part)?;
     let mut offset = file.metadata()?.len();
     ensure!(offset <= size, "临时文件异常，请移走 {}", part.display());
     let parsed = reqwest::Url::parse(url)?;
@@ -215,7 +260,8 @@ fn download(
     let mut buf = vec![0; 256 * 1024];
     report(format!("正在下载 {name} · {host}"));
     while offset < size {
-        let end = (offset + 64 * MIB).min(size) - 1;
+        ensure!(!stop.load(Ordering::Relaxed), "下载暂停");
+        let end = offset.saturating_add(64 * MIB).min(size) - 1;
         let mut response = client
             .get(url)
             .header(RANGE, format!("bytes={offset}-{end}"))
@@ -240,6 +286,7 @@ fn download(
             size
         };
         while offset < limit {
+            ensure!(!stop.load(Ordering::Relaxed), "下载暂停");
             let n = response.read(&mut buf)?;
             ensure!(
                 n > 0 && offset + n as u64 <= limit,
@@ -298,12 +345,40 @@ fn unpack(client: &Client, root: &Path, pkg: Package, report: &Report) -> Result
     Ok(())
 }
 
-fn install_model(client: &Client, model: &Path, weight: &Weight, report: &Report) -> Result<()> {
+fn install_model(
+    settings: &Settings,
+    model: &Path,
+    weight: &Weight,
+    report: &Report,
+) -> Result<()> {
+    let file = hub::File {
+        name: weight.file.into(),
+        size: weight.size,
+        hash: weight.sha256.into(),
+    };
+    let routes = mirrors(
+        settings,
+        Provider::HuggingFace,
+        weight.repo,
+        weight.revision,
+        &file,
+        report,
+    )?;
+    install_file(routes, model, &file, report, &AtomicBool::new(false))
+}
+fn install_file(
+    routes: Vec<(Client, String)>,
+    model: &Path,
+    file: &hub::File,
+    report: &Report,
+    stop: &AtomicBool,
+) -> Result<()> {
     fs::create_dir_all(model.parent().context("模型目录无效")?)?;
     let mut errors = vec![];
-    for url in mirrors(client, weight, report)? {
-        match download(client, &url, model, weight.size, weight.sha256, report) {
-            Ok(()) => return Ok(()),
+    for (client, url) in routes {
+        ensure!(!stop.load(Ordering::Relaxed), "下载暂停");
+        match transfer(&client, &url, model, file.size, &file.hash, report, stop) {
+            Ok(()) => return hub::removal::record(model),
             Err(e) => {
                 let error = format!("{url}：{e:#}");
                 report(error.clone());
@@ -314,7 +389,66 @@ fn install_model(client: &Client, model: &Path, weight: &Weight, report: &Report
     bail!("模型下载未完成：{}", errors.join("；"))
 }
 
+pub fn install_plan(
+    settings: &Settings,
+    plan: &Plan,
+    report: &Report,
+    stop: &AtomicBool,
+) -> Result<()> {
+    plan.validate()?;
+    let dir = plan.dir();
+    fs::create_dir_all(&dir)?;
+    let mut remaining = 0u64;
+    for file in &plan.files {
+        let dest = dir.join(&file.name);
+        ensure!(
+            !dest.with_extension("gguf.aria2").try_exists()?,
+            "存在未完成的外部下载：{}",
+            dest.display()
+        );
+        if !dest.try_exists()? {
+            let part = dest.with_extension("part");
+            let have = if part.try_exists()? {
+                part.metadata()?.len()
+            } else {
+                0
+            };
+            remaining += file.size.saturating_sub(have);
+        }
+    }
+    check_free(&dir, remaining)?;
+    // Publish the entry shard last so an incomplete set cannot appear in the picker.
+    for file in plan.files.iter().rev() {
+        ensure!(!stop.load(Ordering::Relaxed), "下载暂停");
+        let dest = dir.join(&file.name);
+        if dest.try_exists()? {
+            report(format!("校验已有文件 · {}", file.name));
+            verify(&dest, file.size, &file.hash)?;
+        } else {
+            let routes = mirrors(
+                settings,
+                plan.provider,
+                &plan.id,
+                &plan.revision,
+                file,
+                report,
+            )?;
+            install_file(routes, &dest, file, report, stop)?;
+        }
+    }
+    Ok(())
+}
+
 fn check_space(root: &Path, model: &Path, size: u64) -> Result<()> {
+    let part = model.with_extension("part");
+    let downloaded = if part.try_exists()? {
+        part.metadata()?.len()
+    } else {
+        0
+    };
+    check_free(root, size.saturating_sub(downloaded))
+}
+fn check_free(root: &Path, bytes: u64) -> Result<()> {
     use std::{os::windows::ffi::OsStrExt, ptr::null_mut};
     let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
     let mut free = 0u64;
@@ -330,13 +464,7 @@ fn check_space(root: &Path, model: &Path, size: u64) -> Result<()> {
     {
         return Err(std::io::Error::last_os_error().into());
     }
-    let part = model.with_extension("part");
-    let downloaded = if part.try_exists()? {
-        part.metadata()?.len()
-    } else {
-        0
-    };
-    let required = size.saturating_sub(downloaded) + 512 * MIB;
+    let required = bytes.saturating_add(512 * MIB);
     ensure!(
         free >= required,
         "安装磁盘空间不足：需 {} MiB，剩余 {} MiB",
@@ -354,7 +482,7 @@ pub fn prepare_vision(settings: &Settings, report: &Report) -> Result<()> {
         let dir = path.parent().context("视觉组件目录无效")?;
         fs::create_dir_all(dir)?;
         check_space(dir, &path, weight.size)?;
-        install_model(&client(&settings.download_proxy)?, &path, weight, report)?;
+        install_model(settings, &path, weight, report)?;
     }
     verify(&path, weight.size, weight.sha256).context("视觉组件校验失败")
 }
@@ -368,7 +496,54 @@ pub fn prepare(settings: &Settings, allow_model: bool, report: &Report) -> Resul
     } else {
         settings.check_model()?;
     }
-    if let Some((path, weight)) = settings.vision_component()?
+    let library = hub::Library::load()?;
+    if let Some(plan) = library.find(&model) {
+        for file in plan.files.iter().filter(|f| !f.vision()) {
+            let path = plan.dir().join(&file.name);
+            let mut magic = [0; 4];
+            File::open(&path)
+                .with_context(|| format!("缺少文件 {}", file.name))?
+                .read_exact(&mut magic)?;
+            ensure!(
+                &magic == b"GGUF" && !path.with_extension("gguf.aria2").try_exists()?,
+                "无效或未完成的模型分片：{}",
+                file.name
+            );
+            ensure!(
+                path.metadata()
+                    .with_context(|| format!("缺少文件 {}", file.name))?
+                    .len()
+                    == file.size,
+                "模型大小不匹配：{}",
+                file.name
+            );
+        }
+    }
+    if let Some(path) = library.projector(&model) {
+        report("正在校验模型的视觉组件…".into());
+        ensure!(
+            path.is_absolute()
+                && path
+                    .extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("gguf"))
+                && !path.with_extension("gguf.aria2").exists(),
+            "视觉组件路径无效或未下载完成"
+        );
+        let mut magic = [0; 4];
+        File::open(&path)
+            .with_context(|| format!("无法打开视觉组件：{}", path.display()))?
+            .read_exact(&mut magic)?;
+        ensure!(&magic == b"GGUF", "视觉组件不是 GGUF");
+        if let Some(plan) = library.find(&model)
+            && let Some(file) = plan
+                .files
+                .iter()
+                .find(|f| f.vision() && plan.dir().join(&f.name) == path)
+        {
+            verify(&path, file.size, &file.hash)?;
+        }
+    } else if !library.overrides_vision(&model)
+        && let Some((path, weight)) = settings.vision_component()?
         && path.try_exists()?
     {
         report("正在校验本地视觉组件…".into());
@@ -387,7 +562,7 @@ pub fn prepare(settings: &Settings, allow_model: bool, report: &Report) -> Resul
     if !missing && ps.is_file() && exe.is_file() {
         return Ok(());
     }
-    let client = client(&settings.download_proxy)?;
+    let client = client(settings.network.proxies(&settings.download_proxy, false)[0])?;
     if !ps.is_file() {
         unpack(&client, &root, ps_package(), report).context("安装 PowerShell 7 失败")?;
     }
@@ -396,7 +571,7 @@ pub fn prepare(settings: &Settings, allow_model: bool, report: &Report) -> Resul
             .context("安装 llama.cpp 失败")?;
     }
     if missing {
-        install_model(&client, &model, weight, report)?;
+        install_model(settings, &model, weight, report)?;
     }
     report("正在启动本地模型…".into());
     Ok(())
@@ -443,6 +618,22 @@ mod tests {
         });
         let client = Client::builder().no_proxy().build()?;
         let hash = format!("{:x}", Sha256::digest(b"GGUF"));
+        assert!(
+            transfer(
+                &client,
+                &url,
+                &dest,
+                4,
+                &hash,
+                &|_| {},
+                &AtomicBool::new(true)
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("暂停")
+        );
+        assert_eq!(fs::read(&part)?, b"GG");
+        assert!(!dest.exists());
         let fetch = || download(&client, &url, &dest, 4, &hash, &|_| {});
         assert!(fetch().is_err());
         assert_eq!(fs::read(&part)?, b"GG");
@@ -474,7 +665,7 @@ mod tests {
             &mut original.take(weight.size - 16 * MIB),
             &mut File::create(path.with_extension("part"))?,
         )?;
-        install_model(&client, &path, weight, &report)?;
+        install_model(&Settings::default(), &path, weight, &report)?;
         verify(&path, weight.size, weight.sha256)
     }
 }

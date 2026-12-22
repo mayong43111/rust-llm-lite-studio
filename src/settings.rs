@@ -94,11 +94,12 @@ fn lmstudio_models() -> Result<PathBuf> {
 fn is_weight(path: &Path) -> bool {
     path.extension()
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-        && path.file_stem().is_some_and(|name| {
+        && path.file_name().is_some_and(|name| {
             !name
                 .to_string_lossy()
                 .to_ascii_lowercase()
                 .contains("mmproj")
+                && crate::hub::shard(&name.to_string_lossy()).is_none_or(|(_, i, _)| i == 1)
         })
 }
 
@@ -149,6 +150,21 @@ pub fn local_models(saved: &Settings, current: Option<&str>) -> Result<Vec<PathB
     for root in roots {
         scan_models(&root, &mut paths)?;
     }
+    let library = crate::hub::Library::load()?;
+    paths.extend(
+        library
+            .profiles
+            .keys()
+            .filter(|p| is_weight(p) && p.is_file() && !p.with_extension("gguf.aria2").exists())
+            .cloned(),
+    );
+    paths.extend(
+        library
+            .installed
+            .iter()
+            .map(crate::hub::Plan::model)
+            .filter(|p| p.is_file() && !p.with_extension("gguf.aria2").exists()),
+    );
     for name in current.into_iter().chain([saved.model_path.as_str()]) {
         let path = Path::new(name);
         if is_weight(path) && path.is_file() && !path.with_extension("gguf.aria2").try_exists()? {
@@ -156,6 +172,7 @@ pub fn local_models(saved: &Settings, current: Option<&str>) -> Result<Vec<PathB
         }
     }
     paths.sort_by_cached_key(|p| p.to_string_lossy().to_lowercase());
+    paths.retain(|p| !library.hidden(p));
     paths.dedup_by(|a, b| a.as_os_str().eq_ignore_ascii_case(b.as_os_str()));
     paths.sort_by_cached_key(|p| {
         p.file_name()
@@ -192,6 +209,8 @@ impl Backend {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     #[serde(default)]
+    pub network: crate::hub::Network,
+    #[serde(default)]
     pub backend: Backend,
     #[serde(default)]
     pub model_path: String,
@@ -215,6 +234,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            network: Default::default(),
             backend: Backend::default(),
             model_path: String::new(),
             model_dir: String::new(),
@@ -294,7 +314,9 @@ impl Settings {
             &scanned
         };
         if let Some(path) = paths.iter().find(|p| {
-            p.starts_with(&dir) && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file))
+            p.starts_with(&dir)
+                && p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(file))
+                && !crate::hub::managed_path(p)
         }) {
             return Ok(path.clone());
         }
@@ -391,17 +413,21 @@ impl Settings {
             "温度或 Top P 超出范围"
         );
         ensure!(
-            (64..=4096).contains(&self.max_tokens)
-                && (4096..=32768).contains(&self.context)
+            (64..=65536).contains(&self.max_tokens)
+                && (4096..=1048576).contains(&self.context)
                 && self.max_tokens < self.context,
             "回复上限必须小于上下文长度"
         );
         ensure!(
-            (1..=12).contains(&self.threads) && self.gpu_layers <= 99,
+            (1..=Self::thread_limit()).contains(&self.threads) && self.gpu_layers <= 999,
             "线程数或 GPU 层数超出范围"
         );
+        self.network.validate()?;
         Self::validate_proxy(&self.download_proxy).context("下载代理无效")?;
         Self::validate_proxy(&self.proxy)
+    }
+    pub fn thread_limit() -> u32 {
+        std::thread::available_parallelism().map_or(12, |n| n.get().max(12) as u32)
     }
     pub fn validate_directories(&self) -> Result<()> {
         self.general_dir()?;
@@ -473,6 +499,38 @@ pub(crate) fn save_json(path: PathBuf, value: &impl Serialize) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_first_shard_is_selectable_and_catalog_does_not_replace_presets() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root
+            .path()
+            .join(r"Hugging Face\org\model")
+            .join("a".repeat(40));
+        fs::create_dir_all(&dir)?;
+        for name in [
+            "large-00001-of-00002.gguf",
+            "large-00002-of-00002.GGUF",
+            Model::Qwen35.weight().file,
+        ] {
+            fs::write(dir.join(name), b"GGUF")?;
+        }
+        let mut paths = vec![];
+        scan_models(root.path(), &mut paths)?;
+        assert_eq!(paths.len(), 2);
+        let s = Settings {
+            model_dir: root.path().display().to_string(),
+            context: 131072,
+            max_tokens: 16384,
+            gpu_layers: 180,
+            ..Default::default()
+        };
+        s.validate()?;
+        assert_eq!(
+            s.resolve_preset(Model::Qwen35, Some(&paths))?,
+            root.path().join(Model::Qwen35.weight().file)
+        );
+        Ok(())
+    }
     #[test]
     fn independent_model_directories_inherit_and_scan_recursively() -> Result<()> {
         let root = tempfile::tempdir()?;

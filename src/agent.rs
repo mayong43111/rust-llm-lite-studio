@@ -259,22 +259,42 @@ pub fn ready(settings: &Settings) -> Result<RuntimeInfo> {
     }
     let log = crate::console::create_log().context("无法创建模型控制台日志")?;
     let model = settings.check_model()?;
+    let library = crate::hub::Library::load()?;
+    let profile = library.profile(&model);
+    let threads = profile.and_then(|p| p.threads).unwrap_or(settings.threads);
+    let context = profile.and_then(|p| p.context).unwrap_or(settings.context);
     let layers = if settings.backend == Backend::Cpu {
         0
     } else {
-        settings.gpu_layers
+        profile
+            .and_then(|p| p.layers)
+            .unwrap_or(settings.gpu_layers)
     };
     let client = local()?;
-    let projector = settings.vision_component()?;
+    let projector = if library.overrides_vision(&model) {
+        library.projector(&model)
+    } else {
+        settings.vision_component()?.map(|(p, _)| p)
+    };
     with_local_port(|port| {
         let mut server = runtime(install::engine(settings.backend)?)?;
-        if let Some((projector, _)) = &projector
+        if let Some(projector) = &projector
             && projector.is_file()
         {
             server
                 .arg("--mmproj")
                 .arg(projector)
                 .args(["--image-max-tokens", "1024"]);
+        }
+        if library.find(&model).is_none()
+            && (settings.model_path.is_empty()
+                || crate::settings::Model::ALL.iter().any(|id| {
+                    model
+                        .file_name()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(id.weight().file))
+                }))
+        {
+            server.args(["--reasoning", "off", "--spec-type", "ngram-simple"]);
         }
         let mut child = server
             .args(["--port", &port.to_string()])
@@ -287,9 +307,9 @@ pub fn ready(settings: &Settings) -> Result<RuntimeInfo> {
                 "-np",
                 "1",
                 "-c",
-                &settings.context.to_string(),
+                &context.to_string(),
                 "-t",
-                &settings.threads.to_string(),
+                &threads.to_string(),
                 "-dev",
                 settings.backend.device(),
                 "-ngl",
@@ -300,10 +320,6 @@ pub fn ready(settings: &Settings) -> Result<RuntimeInfo> {
                 "f16",
                 "-ctv",
                 "f16",
-                "--reasoning",
-                "off",
-                "--spec-type",
-                "ngram-simple",
             ])
             .current_dir(base()?)
             .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)

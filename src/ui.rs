@@ -1,3 +1,4 @@
+mod catalog;
 mod chat;
 mod preferences;
 
@@ -157,6 +158,8 @@ fn field(value: &str, hint: &'static str, window: &mut Window, cx: &mut App) -> 
 enum Page {
     Chat,
     Models,
+    Discover,
+    Downloads,
     Console,
     Settings,
 }
@@ -183,6 +186,7 @@ struct Studio {
     setup: bool,
     saved: Settings,
     fields: Fields,
+    hub: catalog::Hub,
     installed: Vec<PathBuf>,
     scan_task: Option<Task<()>>,
     local_only: bool,
@@ -288,6 +292,7 @@ impl Studio {
             })
             .unwrap_or(true)
         });
+        let (hub, error) = catalog::Hub::new(window, cx);
         let mut this = Self {
             logo,
             jobs,
@@ -299,10 +304,11 @@ impl Studio {
             stop: None,
             stopping: false,
             progress: String::new(),
-            error: None,
+            error,
             notice: None,
             runtime: None,
             fields: Fields::new(&settings, window, cx),
+            hub,
             saved: settings,
             installed: vec![],
             scan_task: None,
@@ -549,7 +555,8 @@ impl Studio {
             (Page::Console, TERMINAL, "运行控制台"),
             (Page::Settings, SLIDERS, "设置"),
         ] {
-            let active = page == self.page;
+            let active = page == self.page
+                || (page == Page::Models && matches!(self.page, Page::Discover | Page::Downloads));
             side = side.child(
                 row()
                     .id(title)
@@ -688,6 +695,7 @@ impl Render for Studio {
         let page = match self.page {
             Page::Chat => self.chat(cx),
             Page::Models => self.models(cx),
+            Page::Discover | Page::Downloads => self.catalog(cx),
             Page::Settings => self.preferences(cx),
             Page::Console => self.log_page(cx),
         };
