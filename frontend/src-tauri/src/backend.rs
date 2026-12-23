@@ -338,10 +338,10 @@ async fn read_bounded(mut response: reqwest::Response, limit: usize) -> Result<V
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|error| format!("读取本地服务响应失败：{error}"))?
+        .map_err(|error| format!("读取服务响应失败：{error}"))?
     {
         if body.len().saturating_add(chunk.len()) > limit {
-            return Err("本地服务响应数据过大。".into());
+            return Err("服务响应数据过大。".into());
         }
         body.extend_from_slice(&chunk);
     }

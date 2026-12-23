@@ -100,6 +100,10 @@ fn main() {
         .manage(catalog::Downloads::default())
         .invoke_handler(tauri::generate_handler![
             confirm_chat_action,
+            backend::agent::daily::daily_load,
+            backend::agent::daily::daily_configure,
+            backend::agent::daily::daily_delete,
+            backend::agent::daily::daily_generate,
             screenshot::capture_region,
             browser::browser_layout,
             browser::browser_region,

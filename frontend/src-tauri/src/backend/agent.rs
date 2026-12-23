@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::path::PathBuf;
 
 mod command;
+pub(crate) mod daily;
 mod news;
 
 #[derive(Serialize, Deserialize)]

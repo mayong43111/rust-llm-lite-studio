@@ -9,9 +9,11 @@ type BrowserProps = {
   region: RegionStatus | null
   changeRegion: (action: 'start' | 'parent' | 'clear') => void
   busy: boolean
+  reportUrl: string
+  clearReportUrl: (value: string) => void
 }
 
-export function BrowserPane({ visible, collapsed, close, region, changeRegion, busy }: BrowserProps) {
+export function BrowserPane({ visible, collapsed, close, region, changeRegion, busy, reportUrl, clearReportUrl }: BrowserProps) {
   const surface = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState<number>()
   const [address, setAddress] = useState('')
@@ -49,6 +51,15 @@ export function BrowserPane({ visible, collapsed, close, region, changeRegion, b
     setError('')
     void navigateBrowser(op).catch((e) => setError(String(e)))
   }
+
+  useLayoutEffect(() => {
+    if (visible && ready && reportUrl) {
+      void navigateBrowser({ action: 'open', url: reportUrl })
+        .then(() => setError(''))
+        .catch(e => setError(String(e)))
+        .finally(() => clearReportUrl(''))
+    }
+  }, [visible, ready, reportUrl, clearReportUrl])
 
   return <section className="browser-pane" aria-label="浏览器" hidden={!visible} style={{ width }}>
     <form className="browser-bar" onSubmit={(event) => {

@@ -76,6 +76,35 @@ export const setModelProjector = (path: string, projector: string): Promise<void
 export const runtimeLog = (): Promise<string> => invoke('runtime_log')
 export const startModel = (options: StartOptions): Promise<Connection> => invoke('start_model', { options })
 export const stopModel = (): Promise<void> => invoke('stop_model')
+
+export type DailyStock = { market: string; code: string }
+export type DailySection =
+  | { kind: 'weather'; location: string }
+  | { kind: 'stock'; stocks: DailyStock[] }
+  | { kind: 'news'; urls: string[]; topic: string; priority: string; count: number }
+export type DailyReport = {
+  id: string
+  time: number
+  pending: DailySection[]
+  chapters: {
+    title: string
+    text: string
+    source: string
+    entries: { title: string; url: string; detail: string; prices?: { date: string; close: number }[]; interpretation?: string }[]
+    warnings: string[]
+  }[]
+}
+
+export const loadDaily = () => invoke<{ sections: DailySection[]; history: DailyReport[] }>('daily_load')
+export const saveDaily = (sections: DailySection[]) => invoke<void>('daily_configure', { sections })
+export const deleteDaily = (ids: string[]) => invoke<void>('daily_delete', { ids })
+export function generateDaily(requestId: string, resume: string | null, progress: (text: string) => void, onReport: (report: DailyReport) => void) {
+  const channel = new Channel<AgentEvent>()
+  channel.onmessage = (event) => { if (event.type === 'progress') progress(event.text) }
+  const reports = new Channel<DailyReport>()
+  reports.onmessage = onReport
+  return invoke<DailyReport>('daily_generate', { requestId, resume, onEvent: channel, onReport: reports })
+}
 export const discoverModels = (source: string, query: string, options: NetworkOptions): Promise<[Catalog, string]> => invoke('discover_models', { source, query, options })
 export const testModelRoutes = (options: NetworkOptions): Promise<string> => invoke('test_model_routes', { options })
 export const downloadEngine = (backend: string, options: NetworkOptions): Promise<string> => invoke('download_engine', { backend, options })

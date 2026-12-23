@@ -1,6 +1,6 @@
 // Invoked by WebView2 with serialized arguments from browser.rs.
 // oxlint-disable-next-line no-unused-vars
-function operateBrowser({ op, expected, page, filled, scope }) {
+function operateBrowser({ op, expected, page, filled, scope, report }) {
   const key = Symbol.for('lite.browser.targets')
   const normalize = (value) => value.replace(/[\s\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim()
   const clean = (value) => normalize(value).slice(0, 96)
@@ -50,7 +50,7 @@ function operateBrowser({ op, expected, page, filled, scope }) {
         const url = target.href.split('#')[0]
         if (urls.has(url)) continue
         urls.add(url)
-        const card = a.closest('li,article,[role=listitem]')
+        const card = !report && a.closest('li,article,[role=listitem]')
         const preview = card && container.contains(card) && card.querySelector('p,.summary,.description')
         articles.push({ title: target.label, url, preview: preview ? clean(preview.innerText) : '' })
       }
@@ -73,6 +73,10 @@ function operateBrowser({ op, expected, page, filled, scope }) {
       }
     } else if (scope) {
       collect(root)
+    }
+    if (report) {
+      if (!articles.length) collect(root)
+      return { articles }
     }
     const newsList = articles.length >= 2
     const headings = 'h1,h2,h3,h4,[role=heading]'

@@ -7,6 +7,7 @@ use wry::{
 };
 
 pub mod proxy;
+pub mod reader;
 
 // Keep the external page in a separate WebView2 profile, without Tauri's IPC bridge.
 thread_local! {
@@ -28,7 +29,7 @@ pub struct Bounds {
     height: u32,
 }
 
-fn address(raw: &str) -> Result<String, String> {
+pub(crate) fn address(raw: &str) -> Result<String, String> {
     let url = url::Url::parse(raw).map_err(|_| "请输入完整的 HTTP 或 HTTPS 网址。")?;
     if !matches!(url.scheme(), "https" | "http")
         || !url.username().is_empty()

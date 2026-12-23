@@ -4,6 +4,7 @@ import remarkGfm from 'remark-gfm'
 import {
   ArrowUp,
   BookOpen,
+  CalendarDays,
   ShieldCheck,
   Boxes,
   ChevronDown,
@@ -27,6 +28,7 @@ import {
   X,
 } from 'lucide-react'
 import { ConsolePage } from './pages/ConsolePage'
+import { DailyPage } from './pages/DailyPage'
 import { BrowserPane } from './BrowserPane'
 import { browserRegion, navigateBrowser, type ListContext, type RegionStatus } from './backend'
 import { ModelsPage } from './pages/ModelsPage'
@@ -74,7 +76,7 @@ type StoredDrafts = {
 }
 
 const STORAGE_KEY = 'lite-assistant.drafts.v1'
-type Page = 'chat' | 'models' | 'console' | 'settings'
+type Page = 'chat' | 'daily' | 'models' | 'console' | 'settings'
 
 function createDraft(): Draft {
   return { id: crypto.randomUUID(), text: '', updatedAt: Date.now(), messages: [], attachments: [] }
@@ -197,6 +199,8 @@ function App() {
   const [images, setImages] = useState<Record<string, string>>({})
   const [addingImage, setAddingImage] = useState(false)
   const [generation, setGeneration] = useState<Generation | null>(null)
+  const [dailyBusy, setDailyBusy] = useState(false)
+  const [reportUrl, setReportUrl] = useState('')
   const [progress, setProgress] = useState('')
   const [allowAll, setAllowAll] = useState(false)
   const allowedDraft = useRef<string | null>(null)
@@ -430,7 +434,7 @@ function App() {
       setRegion(null)
       setChatError(String(error))
     }
-  }, [])
+  }, [setChatError])
 
   useEffect(() => {
     if (!region) return
@@ -460,6 +464,7 @@ function App() {
   }, [browserVisible, activeId, changeRegion])
 
   async function submit() {
+    if (dailyBusy) { setChatError('日报正在生成，请先等待完成或停止日报。'); return }
     const draft = draftsRef.current.find((item) => item.id === activeIdRef.current)
     if (!draft || !connection || generationRef.current || addingImage || region?.state === 'picking' || (!draft.text.trim() && !draft.attachments.length)) return
     const scope = browserVisible ? region?.id : undefined
@@ -665,6 +670,9 @@ function App() {
             }}>
               <Globe size={18} /><span>浏览器</span>
             </button>}
+            {desktopAvailable && <button className={`nav-item ${page === 'daily' ? 'active' : ''}`} aria-label="日报" title={sidebarCollapsed ? '日报' : undefined} aria-current={page === 'daily' ? 'page' : undefined} onClick={() => setPage('daily')}>
+              <CalendarDays size={18} /><span>{dailyBusy ? '日报 · 生成中' : '日报'}</span>
+            </button>}
           </div>
           <div className="nav-group" role="group" aria-labelledby="management-heading">
             <div className="nav-heading" id="management-heading">管理</div>
@@ -710,7 +718,7 @@ function App() {
       </aside>
 
       {desktopAvailable && <BrowserPane visible={browserVisible} collapsed={sidebarCollapsed} close={() => setBrowserOpen(false)}
-        region={region} changeRegion={changeRegion} busy={!!generation} />}
+        region={region} changeRegion={changeRegion} busy={!!generation} reportUrl={reportUrl} clearReportUrl={setReportUrl} />}
       <main className="main-panel" hidden={page !== 'chat'}>
         <header className="topbar">
           <div className="topbar-content content-frame">
@@ -848,9 +856,15 @@ function App() {
           </div>
         </div>
       </main>
-      <ModelsPage hidden={page !== 'models'} onNetwork={() => { setSettingsSection('network'); setPage('settings') }} connection={connection} port={port} onPort={setPort} onConnect={() => void connect()} connecting={connecting} loadingModelPath={loadingModelPath} blocked={!!generation} connectionError={connectionError || settingsError} desktop={desktopAvailable} settings={settings} models={models} modelsError={modelsError} onSaveSettings={saveSettings} onRefresh={() => void refreshModels()} onStart={(next) => void start(next.modelPath, next)} onStop={() => void stopRuntime()} />
+      {desktopAvailable && <DailyPage hidden={page !== 'daily'} connected={!!connection} blocked={!!generation || connecting || !!loadingModelPath} onBusy={setDailyBusy} onOpen={(url) => {
+        setPage('chat')
+        setBrowserOpen(true)
+        setReportUrl(url)
+        void expandBrowser().catch((error) => setChatError(String(error)))
+      }} />}
+      <ModelsPage hidden={page !== 'models'} onNetwork={() => { setSettingsSection('network'); setPage('settings') }} connection={connection} port={port} onPort={setPort} onConnect={() => void connect()} connecting={connecting} loadingModelPath={loadingModelPath} blocked={!!generation || dailyBusy} connectionError={connectionError || settingsError} desktop={desktopAvailable} settings={settings} models={models} modelsError={modelsError} onSaveSettings={saveSettings} onRefresh={() => void refreshModels()} onStart={(next) => void start(next.modelPath, next)} onStop={() => void stopRuntime()} />
       <ConsolePage hidden={page !== 'console'} connected={!!connection} />
-      <SettingsPage hidden={page !== 'settings'} section={settingsSection} onSection={setSettingsSection} theme={theme} onTheme={changeTheme} connection={connection} settings={settings} activeSettings={activeSettings} onSave={saveSettings} busy={connecting || !!generation} onRestart={() => { if (window.confirm('重启由本应用管理的模型？')) void start() }} />
+      <SettingsPage hidden={page !== 'settings'} section={settingsSection} onSection={setSettingsSection} theme={theme} onTheme={changeTheme} connection={connection} settings={settings} activeSettings={activeSettings} onSave={saveSettings} busy={connecting || !!generation || dailyBusy} onRestart={() => { if (window.confirm('重启由本应用管理的模型？')) void start() }} />
     </div>
   )
 }
