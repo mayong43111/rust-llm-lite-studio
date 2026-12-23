@@ -29,7 +29,7 @@ import { ConsolePage } from './pages/ConsolePage'
 import { ModelsPage } from './pages/ModelsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import type { SettingsSection } from './pages/SettingsPage'
-import { agentChat, connectLocal, currentConnection, defaultEngine, desktopAvailable, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
+import { agentChat, captureRegion, connectLocal, currentConnection, defaultEngine, desktopAvailable, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
 import type { ChatInput, Connection, LocalModel } from './backend'
 import { defaultSettings, loadSettings, searchOptions, SETTINGS_KEY, validateSettings } from './settings'
 import type { AppSettings } from './settings'
@@ -457,16 +457,23 @@ function App() {
     } finally { setApprovalBusy(null) }
   }
 
-  async function attach(blobs: { blob: Blob; name: string }[], draftId = activeIdRef.current) {
+  async function attach(source: File[] | 'screenshot') {
+    const draftId = activeIdRef.current
     const draft = draftsRef.current.find((item) => item.id === draftId)
     if (!draft || addingImageRef.current) return
-    if (draft.attachments.length + blobs.length > 3) { setChatError('每条消息最多添加 3 张图片。'); return }
+    if (draft.attachments.length + (source === 'screenshot' ? 1 : source.length) > 3) { setChatError('每条消息最多添加 3 张图片。'); return }
     addingImageRef.current = true
     setAddingImage(true)
     setChatError('')
     const added: Attachment[] = []
     try {
-      for (const { blob, name } of blobs) added.push(await addImage(blob, name))
+      if (source === 'screenshot') {
+        const blob = await (desktopAvailable ? captureRegion() : captureScreen())
+        if (!blob) return
+        added.push(await addImage(blob, '截图'))
+      } else {
+        for (const file of source) added.push(await addImage(file, file.name))
+      }
       if (!draftsRef.current.some((item) => item.id === draftId)) {
         await deleteImages(added.map((item) => item.id))
         return
@@ -475,14 +482,8 @@ function App() {
     } catch (error) {
       try { await deleteImages(added.map((item) => item.id)) }
       catch (cleanup) { setChatError(`添加附件失败：${String(error)}；清理失败：${String(cleanup)}`); return }
-      setChatError(String(error))
+      setChatError(source === 'screenshot' ? `截图失败：${String(error)}` : String(error))
     } finally { addingImageRef.current = false; setAddingImage(false) }
-  }
-
-  async function screenshot() {
-    const draftId = activeIdRef.current
-    try { await attach([{ blob: await captureScreen(), name: '截图' }], draftId) }
-    catch (error) { setChatError(`截图失败：${String(error)}`) }
   }
 
   async function removeAttachment(id: string) {
@@ -726,9 +727,9 @@ function App() {
                   </details>
                   <span className="composer-divider" aria-hidden="true" />
                   <button className={`composer-tool approval-toggle ${allowAll ? 'active' : ''}`} disabled={!!generation && !allowAll} aria-pressed={allowAll} title={allowAll ? '仅当前会话全部允许，点击恢复手动审批' : '命令和搜索逐次审批，点击切换为全部允许'} onClick={() => setApprovalMode(!allowAll)}><ShieldCheck size={16} /><span>{allowAll ? '全部允许' : '手动审批'}</span></button>
-                  <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void attach(files.map((file) => ({ blob: file, name: file.name }))) }} />
+                  <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void attach(files) }} />
                   <button className="composer-tool" disabled={addingImage} aria-label="添加图片" title="添加图片" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
-                  <button className="composer-tool" disabled={addingImage} aria-label="截图" title="选择屏幕或窗口并截图" onClick={() => void screenshot()}><Scan size={16} /></button>
+                  <button className="composer-tool" disabled={addingImage} aria-label="截图" title={desktopAvailable ? '拖框截图（Esc 取消，结果复制到剪贴板）' : '选择屏幕或窗口并截图'} onClick={() => void attach('screenshot')}><Scan size={16} /></button>
                 </div>
                 {generation
                   ? <button className="send-button stopping-button" disabled={stopping} aria-label="停止生成" title="停止生成" onClick={() => void stop()}><Square size={13} fill="currentColor" /></button>

@@ -24,6 +24,11 @@ export function projectorForModel(model: LocalModel, settings: { modelPath: stri
 
 export const desktopAvailable = isTauri()
 
+export async function captureRegion(): Promise<Blob | null> {
+  const png = await invoke<ArrayBuffer>('capture_region')
+  return png.byteLength ? new Blob([png], { type: 'image/png' }) : null
+}
+
 export function connectLocal(port: number): Promise<Connection> {
   return invoke('connect_local', { port })
 }

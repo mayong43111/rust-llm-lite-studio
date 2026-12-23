@@ -7,6 +7,7 @@ mod hub;
 #[allow(dead_code)]
 mod install;
 mod runtime;
+mod screenshot;
 #[allow(dead_code)]
 mod settings;
 
@@ -70,6 +71,7 @@ fn main() {
         .manage(runtime::Runtime::default())
         .manage(catalog::Downloads::default())
         .invoke_handler(tauri::generate_handler![
+            screenshot::capture_region,
             backend::connect_local,
             backend::current_connection,
             backend::stop_chat,

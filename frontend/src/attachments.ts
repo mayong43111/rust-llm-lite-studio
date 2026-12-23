@@ -65,9 +65,13 @@ export async function addImage(blob: Blob, name: string): Promise<Attachment> {
   return attachment
 }
 
-export async function captureScreen(): Promise<Blob> {
+export async function captureScreen(): Promise<Blob | null> {
   if (!navigator.mediaDevices?.getDisplayMedia) throw new Error('当前环境不支持屏幕捕获。')
-  const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false })
+  const stream = await navigator.mediaDevices.getDisplayMedia({ video: true, audio: false }).catch((error: unknown) => {
+    if (error instanceof DOMException && (error.name === 'NotAllowedError' || error.name === 'AbortError')) return null
+    throw error
+  })
+  if (!stream) return null
   try {
     const video = document.createElement('video')
     video.muted = true
@@ -82,6 +86,6 @@ export async function captureScreen(): Promise<Blob> {
     const context = canvas.getContext('2d')
     if (!context) throw new Error('无法处理截图。')
     context.drawImage(video, 0, 0, canvas.width, canvas.height)
-    return await new Promise((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('截图保存失败。')), 'image/png'))
+    return await new Promise<Blob>((resolve, reject) => canvas.toBlob((blob) => blob ? resolve(blob) : reject(new Error('截图保存失败。')), 'image/png'))
   } finally { stream.getTracks().forEach((track) => track.stop()) }
 }
