@@ -39,10 +39,10 @@ export function connectLocal(port: number): Promise<Connection> {
 }
 export const currentConnection = (): Promise<Connection | null> => invoke('current_connection')
 
-export function agentChat(requestId: string, messages: ChatInput[], options: InferenceOptions, browserOpen: boolean, browserScope: string | undefined, listContext: ListContext | undefined, onEvent: (event: AgentEvent) => void): Promise<'completed' | 'cancelled'> {
+export function agentChat(requestId: string, messages: ChatInput[], options: InferenceOptions, browserOpen: boolean, browserScope: string | undefined, listContext: ListContext | undefined, browserReadChars: number, onEvent: (event: AgentEvent) => void): Promise<'completed' | 'cancelled'> {
   const channel = new Channel<AgentEvent>()
   channel.onmessage = onEvent
-  return invoke('agent_chat', { requestId, messages, options, browserOpen, browserScope, listContext, onEvent: channel })
+  return invoke('agent_chat', { requestId, messages, options, browserOpen, browserScope, listContext, browserReadChars, onEvent: channel })
 }
 
 export type RegionStatus = { state: 'idle' } | { state: 'picking' } | { state: 'selected'; tag: string; parent: boolean }
@@ -50,18 +50,27 @@ export const browserRegion = (action: 'start' | 'status' | 'parent' | 'clear', i
   invoke<RegionStatus>('browser_region', { action, id })
 
 export const expandBrowser = () => invoke<void>('browser_expand')
+export const clearBrowserCookies = () => invoke<void>('browser_clear_cookies')
 export type BrowserProxy = { mode: 'off' | 'all' | 'auto'; address: string; domains: string }
 export const browserProxy = () => invoke<BrowserProxy>('browser_proxy')
 export const saveBrowserProxy = (config: BrowserProxy) => invoke<void>('save_browser_proxy', { config })
 export const navigateBrowser = (op: { action: 'open'; url: string } | { action: 'back' | 'forward' | 'reload' }) =>
   invoke<void>('browser_navigate', { op })
 
-export function layoutBrowser(rect: DOMRect | null, onAddress: (url: string) => void) {
-  const status = new Channel<string>()
-  status.onmessage = onAddress
+export type BrowserTab = { id: number; url: string; title: string }
+export type BrowserEvent =
+  | { type: 'state'; tabs: BrowserTab[]; active: number }
+  | { type: 'update'; tab: BrowserTab }
+  | { type: 'error'; message: string }
+export const changeBrowserTab = (action: { action: 'new' } | { action: 'select' | 'close'; id: number }) =>
+  invoke<void>('browser_tab', { action })
+
+export function layoutBrowser(rect: DOMRect | null, busy: boolean, onEvent: (event: BrowserEvent) => void) {
+  const status = new Channel<BrowserEvent>()
+  status.onmessage = onEvent
   const px = (v: number) => Math.round(v * window.devicePixelRatio)
   const bounds = rect && { x: px(rect.x), y: px(rect.y), width: px(rect.width), height: px(rect.height) }
-  return invoke<void>('browser_layout', { bounds, status })
+  return invoke<void>('browser_layout', { bounds, busy, status })
 }
 
 export const resolveAgentApproval = (requestId: string, approvalId: string, approved: boolean): Promise<void> =>

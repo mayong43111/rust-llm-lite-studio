@@ -1,24 +1,64 @@
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, rc::Rc, time::Duration};
+use std::{
+    cell::RefCell,
+    rc::Rc,
+    sync::atomic::{AtomicU64, Ordering},
+    time::Duration,
+};
 use tauri::{AppHandle, ipc::Channel};
 use tokio::sync::{oneshot, watch};
+use webview2_com::Microsoft::Web::WebView2::Win32::{ICoreWebView2_2, ICoreWebView2Environment};
+use windows::core::Interface;
 use wry::{
-    NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder, WebViewExtWindows,
+    NewWindowResponse, PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder,
+    WebViewBuilderExtWindows, WebViewExtWindows,
 };
 
 pub mod proxy;
 pub mod reader;
 
+pub const DEFAULT_READ_CHARS: usize = 800;
+pub const MAX_READ_CHARS: usize = 10_000;
+
 // Keep the external page in a separate WebView2 profile, without Tauri's IPC bridge.
 thread_local! {
-    static PANE: RefCell<Option<Pane>> = const { RefCell::new(None) };
+    static PANE: RefCell<Option<Browser>> = const { RefCell::new(None) };
 }
 
+static NEXT_TAB: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Serialize)]
+pub struct TabInfo {
+    id: u64,
+    url: String,
+    title: String,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum BrowserEvent {
+    State { tabs: Vec<TabInfo>, active: u64 },
+    Update { tab: TabInfo },
+    Error { message: String },
+}
+
+type Status = Rc<RefCell<Option<Channel<BrowserEvent>>>>;
+
 struct Pane {
+    info: Rc<RefCell<TabInfo>>,
     view: WebView,
-    visible: bool,
     loaded: watch::Receiver<bool>,
-    status: Rc<RefCell<Channel<String>>>,
+}
+
+struct Browser {
+    tabs: Vec<Pane>,
+    active: usize,
+    visible: bool,
+    busy: bool,
+    epoch: u64,
+    bounds: Rect,
+    window: tauri::Window,
+    status: Status,
 }
 
 #[derive(Deserialize)]
@@ -46,9 +86,24 @@ fn display_error(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+fn send_status(status: &Status, event: BrowserEvent) {
+    if let Some(channel) = status.borrow().as_ref() {
+        if let Err(e) = channel.send(event) {
+            eprintln!("无法更新浏览器标签页：{e}");
+        }
+    }
+}
+
+fn popup_address(url: &str) -> Result<(), String> {
+    if url != "about:blank" {
+        address(url)?;
+    }
+    Ok(())
+}
+
 async fn on_ui<T: Send + 'static>(
     app: &AppHandle,
-    task: impl FnOnce(&mut Option<Pane>) -> Result<T, String> + Send + 'static,
+    task: impl FnOnce(&mut Option<Browser>) -> Result<T, String> + Send + 'static,
 ) -> Result<T, String> {
     let (tx, rx) = oneshot::channel();
     app.run_on_main_thread(move || {
@@ -71,10 +126,18 @@ pub async fn has_web_page(app: &AppHandle) -> Result<bool, String> {
     .await
 }
 
-async fn evaluate(app: &AppHandle, script: String) -> Result<String, String> {
+async fn evaluate(
+    app: &AppHandle,
+    script: String,
+    tab: Option<u64>,
+    epoch: Option<u64>,
+) -> Result<String, String> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(1);
     on_ui(app, move |slot| {
-        let pane = visible(slot)?;
+        if epoch.is_some_and(|epoch| slot.as_ref().is_none_or(|browser| browser.epoch != epoch)) {
+            return Err("网页选区已取消，请重新选取。".into());
+        }
+        let pane = visible_tab(slot, tab)?;
         if !*pane.loaded.borrow() {
             return Err("网页正在加载，请稍后重试。".into());
         }
@@ -119,6 +182,20 @@ pub async fn browser_region(
     action: RegionAction,
     id: String,
 ) -> Result<RegionStatus, String> {
+    let clearing = matches!(action, RegionAction::Clear);
+    let (tab, epoch, loaded) = on_ui(&app, move |slot| {
+        let browser = slot.as_mut().ok_or("浏览器已关闭。")?;
+        if clearing {
+            browser.epoch = browser.epoch.wrapping_add(1);
+        }
+        let epoch = browser.epoch;
+        let pane = visible(slot)?;
+        Ok((pane.info.borrow().id, epoch, pane.loaded.clone()))
+    })
+    .await?;
+    if matches!(action, RegionAction::Start) {
+        wait_for_page(loaded).await?;
+    }
     let script = if matches!(action, RegionAction::Status) {
         let id = serde_json::json!(id);
         format!(
@@ -128,7 +205,7 @@ pub async fn browser_region(
         let args = serde_json::json!([action, id]);
         format!("({})(...{args})", include_str!("picker.js"))
     };
-    let raw = evaluate(&app, script).await?;
+    let raw = evaluate(&app, script, Some(tab), Some(epoch)).await?;
     serde_json::from_str(&raw).map_err(|_| "当前网页不能选取区域，请刷新后重试。".into())
 }
 
@@ -168,16 +245,23 @@ pub async fn browser_layout(
     app: AppHandle,
     window: tauri::Window,
     bounds: Option<Bounds>,
-    status: Channel<String>,
+    busy: bool,
+    status: Channel<BrowserEvent>,
 ) -> Result<(), String> {
     on_ui(&app, move |slot| {
         let Some(b) = bounds else {
-            if let Some(pane) = slot {
-                pane.view
+            if let Some(browser) = slot {
+                browser.tabs[browser.active]
+                    .view
                     .evaluate_script("window[Symbol.for('lite.browser.region')]?.clear()")
                     .map_err(display_error)?;
-                pane.visible = false;
-                pane.view.set_visible(false).map_err(display_error)?;
+                browser.visible = false;
+                browser.epoch = browser.epoch.wrapping_add(1);
+                browser.busy = busy;
+                browser.tabs[browser.active]
+                    .view
+                    .set_visible(false)
+                    .map_err(display_error)?;
             }
             return Ok(());
         };
@@ -185,47 +269,296 @@ pub async fn browser_layout(
             position: wry::dpi::PhysicalPosition::new(b.x, b.y).into(),
             size: wry::dpi::PhysicalSize::new(b.width, b.height).into(),
         };
-        if let Some(pane) = slot {
-            *pane.status.borrow_mut() = status;
-            pane.view.set_bounds(rect).map_err(display_error)?;
-            pane.view.set_visible(true).map_err(display_error)?;
-            pane.visible = true;
+        if slot.is_none() {
+            *slot = Some(Browser::new(window, rect, Some(status), true)?);
+        } else if let Some(browser) = slot {
+            *browser.status.borrow_mut() = Some(status);
+            browser.bounds = rect;
+            browser.busy = busy;
+            browser.tabs[browser.active]
+                .view
+                .set_bounds(rect)
+                .map_err(display_error)?;
+            browser.tabs[browser.active]
+                .view
+                .set_visible(true)
+                .map_err(display_error)?;
+            browser.visible = true;
+        }
+        let browser = slot.as_mut().ok_or("浏览器初始化失败。")?;
+        browser.busy = busy;
+        browser.notify();
+        Ok(())
+    })
+    .await
+}
+
+impl Browser {
+    fn new(
+        window: tauri::Window,
+        bounds: Rect,
+        channel: Option<Channel<BrowserEvent>>,
+        visible: bool,
+    ) -> Result<Self, String> {
+        let status = Rc::new(RefCell::new(channel));
+        let pane = create_pane(&window, bounds, status.clone(), None, false, visible)?;
+        Ok(Self {
+            tabs: vec![pane],
+            active: 0,
+            visible,
+            busy: false,
+            epoch: 0,
+            bounds,
+            window,
+            status,
+        })
+    }
+
+    fn notify(&self) {
+        send_status(
+            &self.status,
+            BrowserEvent::State {
+                tabs: self
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.info.borrow().clone())
+                    .collect(),
+                active: self.tabs[self.active].info.borrow().id,
+            },
+        );
+    }
+
+    fn activate(&mut self, index: usize) -> Result<(), String> {
+        if index == self.active {
             return Ok(());
         }
-        let status = Rc::new(RefCell::new(status));
-        let events = status.clone();
-        let (tx, loaded) = watch::channel(true);
-        let local = std::env::var_os("LOCALAPPDATA").ok_or("无法确定本地应用目录。")?;
-        let route = proxy::browser_proxy()?.route()?;
-        let directory = std::path::PathBuf::from(local).join(r"LiteAssistant\Browser");
-        let mut context = WebContext::new(Some(directory));
-        let view = route.apply(WebViewBuilder::new_with_web_context(&mut context))
-            .with_bounds(rect)
-            .with_focused(false)
-            .with_incognito(true)
-            .with_html(r#"<!doctype html><meta charset="utf-8"><style>
-                :root{color-scheme:light dark}body{margin:0;display:grid;place-content:center;height:100vh;
-                font:13px/2 "Microsoft YaHei UI",sans-serif;text-align:center;color:GrayText}
-                strong{color:CanvasText;font-size:16px;font-weight:500}
-                </style><strong>浏览器</strong>输入网址，或让右侧助手打开网页"#)
-            .with_navigation_handler(|url| url == "about:blank" || address(&url).is_ok())
-            .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
-            .with_download_started_handler(|_, _| false)
-            .with_on_page_load_handler(move |event, url| {
-                tx.send_replace(matches!(event, PageLoadEvent::Finished));
-                if let Err(e) = events.borrow().send(url) {
-                    eprintln!("无法更新浏览器地址：{e}");
-                }
-            })
-            .build_as_child(&window)
+        self.tabs[self.active]
+            .view
+            .evaluate_script("window[Symbol.for('lite.browser.region')]?.clear()")
             .map_err(display_error)?;
-        *slot = Some(Pane {
-            view,
-            visible: true,
-            loaded,
-            status,
-        });
+        self.tabs[index]
+            .view
+            .set_bounds(self.bounds)
+            .map_err(display_error)?;
+        self.tabs[self.active]
+            .view
+            .set_visible(false)
+            .map_err(display_error)?;
+        if let Err(error) = self.tabs[index].view.set_visible(self.visible) {
+            self.tabs[self.active]
+                .view
+                .set_visible(self.visible)
+                .map_err(display_error)?;
+            return Err(display_error(error));
+        }
+        self.active = index;
+        self.epoch = self.epoch.wrapping_add(1);
         Ok(())
+    }
+
+    fn add(
+        &mut self,
+        environment: ICoreWebView2Environment,
+        popup: bool,
+        foreground: bool,
+    ) -> Result<webview2_com::Microsoft::Web::WebView2::Win32::ICoreWebView2, String> {
+        let pane = create_pane(
+            &self.window,
+            self.bounds,
+            self.status.clone(),
+            Some(environment),
+            popup,
+            false,
+        )?;
+        let webview = pane.view.webview();
+        self.tabs.push(pane);
+        if foreground {
+            if let Err(error) = self.activate(self.tabs.len() - 1) {
+                self.tabs.pop();
+                return Err(error);
+            }
+        }
+        self.notify();
+        Ok(webview)
+    }
+
+    fn index(&self, id: u64) -> Result<usize, String> {
+        self.tabs
+            .iter()
+            .position(|tab| tab.info.borrow().id == id)
+            .ok_or_else(|| "标签页已关闭。".into())
+    }
+}
+
+fn create_pane(
+    window: &tauri::Window,
+    rect: Rect,
+    status: Status,
+    environment: Option<ICoreWebView2Environment>,
+    popup: bool,
+    visible: bool,
+) -> Result<Pane, String> {
+    let id = NEXT_TAB.fetch_add(1, Ordering::Relaxed);
+    let info = Rc::new(RefCell::new(TabInfo {
+        id,
+        url: "about:blank".into(),
+        title: String::new(),
+    }));
+    let navigation_info = info.clone();
+    let navigation_status = status.clone();
+    let title_info = info.clone();
+    let title_status = status.clone();
+    let popup_status = status.clone();
+    let (tx, loaded) = watch::channel(true);
+    let starting = tx.clone();
+    let local = std::env::var_os("LOCALAPPDATA").ok_or("无法确定本地应用目录。")?;
+    let route = proxy::browser_proxy()?.route()?;
+    let directory = std::path::PathBuf::from(local).join(r"LiteAssistant\Browser");
+    let mut context = WebContext::new(Some(directory));
+    let builder = match environment {
+        Some(environment) => WebViewBuilder::new().with_environment(environment),
+        None => route.apply(WebViewBuilder::new_with_web_context(&mut context)),
+    };
+    let builder = builder
+        .with_bounds(rect)
+        .with_focused(false)
+        .with_visible(visible)
+        .with_navigation_handler(move |url| {
+            let allowed = url == "about:blank" || address(&url).is_ok();
+            if allowed {
+                starting.send_replace(false);
+            }
+            allowed
+        })
+        .with_new_window_req_handler(move |url, features| {
+            let result = (|| {
+                popup_address(&url)?;
+                PANE.with(|slot| {
+                    let mut slot = slot
+                        .try_borrow_mut()
+                        .map_err(|_| "浏览器正在处理其他操作。")?;
+                    let browser = slot
+                        .as_mut()
+                        .filter(|browser| browser.visible)
+                        .ok_or("浏览器已关闭或收起。")?;
+                    let source = browser.index(id)?;
+                    let foreground = source == browser.active && !browser.busy;
+                    browser.add(features.opener.environment, true, foreground)
+                })
+            })();
+            match result {
+                Ok(webview) => NewWindowResponse::Create { webview },
+                Err(error) => {
+                    send_status(
+                        &popup_status,
+                        BrowserEvent::Error {
+                            message: format!("无法打开新标签页：{error}"),
+                        },
+                    );
+                    NewWindowResponse::Deny
+                }
+            }
+        })
+        .with_download_started_handler(|_, _| false)
+        .with_document_title_changed_handler(move |title| {
+            let mut info = title_info.borrow_mut();
+            info.title = title.chars().take(128).collect();
+            send_status(&title_status, BrowserEvent::Update { tab: info.clone() });
+        })
+        .with_on_page_load_handler(move |event, url| {
+            tx.send_replace(matches!(event, PageLoadEvent::Finished));
+            let mut info = navigation_info.borrow_mut();
+            info.url = url;
+            send_status(
+                &navigation_status,
+                BrowserEvent::Update { tab: info.clone() },
+            );
+        });
+    let builder = if popup {
+        builder
+    } else {
+        builder.with_html(
+            r#"<!doctype html><meta charset="utf-8"><style>
+        :root{color-scheme:light dark}body{margin:0;display:grid;place-content:center;height:100vh;
+        font:13px/2 "Microsoft YaHei UI",sans-serif;text-align:center;color:GrayText}
+        strong{color:CanvasText;font-size:16px;font-weight:500}
+        </style><strong>浏览器</strong>输入网址，或让右侧助手打开网页"#,
+        )
+    };
+    let view = builder.build_as_child(window).map_err(display_error)?;
+    Ok(Pane { info, view, loaded })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "lowercase")]
+pub enum TabAction {
+    New,
+    Select { id: u64 },
+    Close { id: u64 },
+}
+
+#[tauri::command]
+pub async fn browser_tab(app: AppHandle, action: TabAction) -> Result<(), String> {
+    on_ui(&app, move |slot| {
+        let browser = slot
+            .as_mut()
+            .filter(|browser| browser.visible)
+            .ok_or("请先展开浏览器。")?;
+        if browser.busy {
+            return Err("请先结束当前任务再切换标签页。".into());
+        }
+        match action {
+            TabAction::New => {
+                let environment = browser.tabs[browser.active].view.environment();
+                browser.add(environment, false, true)?;
+            }
+            TabAction::Select { id } => {
+                let index = browser.index(id)?;
+                browser.activate(index)?;
+                browser.notify();
+            }
+            TabAction::Close { id } => {
+                let index = browser.index(id)?;
+                if browser.tabs.len() == 1 {
+                    let environment = browser.tabs[0].view.environment();
+                    browser.add(environment, false, true)?;
+                } else if index == browser.active {
+                    browser.activate(if index > 0 { index - 1 } else { 1 })?;
+                }
+                browser.tabs.remove(index);
+                if index < browser.active {
+                    browser.active -= 1;
+                }
+                browser.notify();
+            }
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[tauri::command]
+pub async fn browser_clear_cookies(app: AppHandle, window: tauri::Window) -> Result<(), String> {
+    on_ui(&app, move |slot| {
+        // Close the old page so its scripts cannot immediately recreate cookies.
+        *slot = None;
+        let rect = Rect {
+            position: wry::dpi::PhysicalPosition::new(0, 0).into(),
+            size: wry::dpi::PhysicalSize::new(1, 1).into(),
+        };
+        *slot = Some(Browser::new(window, rect, None, false)?);
+        let browser = slot.as_ref().ok_or("浏览器初始化失败。")?;
+        let pane = &browser.tabs[browser.active];
+        let view = pane
+            .view
+            .webview()
+            .cast::<ICoreWebView2_2>()
+            .map_err(display_error)?;
+        unsafe {
+            view.CookieManager()
+                .and_then(|manager| manager.DeleteAllCookies())
+        }
+        .map_err(display_error)
     })
     .await
 }
@@ -258,10 +591,24 @@ pub enum Operation {
     },
 }
 
-fn visible(slot: &mut Option<Pane>) -> Result<&mut Pane, String> {
-    slot.as_mut()
-        .filter(|p| p.visible)
-        .ok_or_else(|| "请先展开对话左侧的浏览器。".into())
+fn visible(slot: &mut Option<Browser>) -> Result<&mut Pane, String> {
+    visible_tab(slot, None)
+}
+
+fn visible_tab(slot: &mut Option<Browser>, expected: Option<u64>) -> Result<&mut Pane, String> {
+    let browser = slot
+        .as_mut()
+        .filter(|browser| browser.visible)
+        .ok_or_else(|| "请先展开对话左侧的浏览器。".to_string())?;
+    let pane = &mut browser.tabs[browser.active];
+    if expected.is_some_and(|id| pane.info.borrow().id != id) {
+        return Err("浏览器标签页已切换，请重新开始操作。".into());
+    }
+    Ok(pane)
+}
+
+pub async fn active_tab(app: &AppHandle) -> Result<u64, String> {
+    on_ui(app, |slot| Ok(visible(slot)?.info.borrow().id)).await
 }
 
 fn navigate(view: &WebView, op: &Operation) -> Result<(), String> {
@@ -309,17 +656,27 @@ pub struct Article {
 }
 
 impl Article {
-    pub async fn read(&self, app: &AppHandle) -> Result<String, String> {
+    pub async fn read(&self, app: &AppHandle, tab: Option<u64>) -> Result<String, String> {
         let url = address(&self.url)?;
+        let mut session = Session {
+            tab,
+            ..Default::default()
+        };
         Operation::Open { url: url.clone() }
-            .execute(app, &mut Session::default())
+            .execute(app, &mut session, DEFAULT_READ_CHARS)
             .await?;
         #[derive(Deserialize)]
         struct Page {
             url: String,
             text: String,
         }
-        let raw = evaluate(app, format!("({})()", include_str!("article.js"))).await?;
+        let raw = evaluate(
+            app,
+            format!("({})()", include_str!("article.js")),
+            session.tab,
+            None,
+        )
+        .await?;
         let page: Page = serde_json::from_str(&raw).map_err(|_| "无法提取文章正文。")?;
         if page.url.split('#').next() != Some(url.as_str()) {
             return Err("页面发生跳转或已改变，未使用其内容。".into());
@@ -333,6 +690,7 @@ impl Article {
 
 #[derive(Default)]
 pub struct Session {
+    pub tab: Option<u64>,
     pub scope: Option<String>,
     pub articles: Vec<Article>,
     targets: Vec<Target>,
@@ -356,12 +714,12 @@ async fn wait_for_page(mut loaded: watch::Receiver<bool>) -> Result<(), String> 
 }
 
 // Dispatch inside this WebView only. No system keyboard injection or debugging port.
-async fn press_enter(app: &AppHandle, page: String) -> Result<(), String> {
+async fn press_enter(app: &AppHandle, page: String, tab: u64) -> Result<(), String> {
     use webview2_com::CallDevToolsProtocolMethodCompletedHandler;
     use windows::core::{HSTRING, w};
     let (tx, mut rx) = tokio::sync::mpsc::channel(2);
     let mut loaded = on_ui(app, move |slot| {
-        let pane = visible(slot)?;
+        let pane = visible_tab(slot, Some(tab))?;
         if pane.view.url().map_err(display_error)? != page || !*pane.loaded.borrow() {
             return Err("网页已变化，请重新读取。".into());
         }
@@ -426,7 +784,7 @@ impl Operation {
         }
     }
 
-    pub fn approval(&self, session: &Session) -> Result<(String, bool), String> {
+    pub fn approval(&self, session: &Session, read_chars: usize) -> Result<(String, bool), String> {
         let target = self.target(session)?;
         let confirm = matches!(self, Self::Enter { .. })
             || matches!(self, Self::Click { .. }) && target.is_some_and(Target::submission);
@@ -445,7 +803,7 @@ impl Operation {
                 if session.page.is_empty() {
                     return Err("请先读取当前网页提要。".into());
                 }
-                format!("读取当前网页正文第 {part} 段（最多 800 字符）。")
+                format!("读取当前网页正文第 {part} 段（最多 {read_chars} 字符）。")
             }
             Self::Scroll { pixels } => format!("滚动网页：{pixels} px"),
             Self::Click { .. } if confirm => "确认发送或提交表单（可能向网站发送数据）".into(),
@@ -474,21 +832,37 @@ impl Operation {
         ))
     }
 
-    pub async fn execute(&self, app: &AppHandle, session: &mut Session) -> Result<String, String> {
+    pub async fn execute(
+        &self,
+        app: &AppHandle,
+        session: &mut Session,
+        read_chars: usize,
+    ) -> Result<String, String> {
+        let tab = match session.tab {
+            Some(tab) => tab,
+            None => {
+                let tab = active_tab(app).await?;
+                session.tab = Some(tab);
+                tab
+            }
+        };
         let op = self.clone();
         if matches!(
             op,
             Self::Open { .. } | Self::Back | Self::Forward | Self::Reload
         ) {
             let mut loaded = on_ui(app, move |slot| {
-                let pane = visible(slot)?;
+                let pane = visible_tab(slot, Some(tab))?;
                 let mut loaded = pane.loaded.clone();
                 loaded.borrow_and_update();
                 navigate(&pane.view, &op)?;
                 Ok(loaded)
             })
             .await?;
-            *session = Session::default();
+            *session = Session {
+                tab: Some(tab),
+                ..Session::default()
+            };
             tokio::time::timeout(Duration::from_secs(15), loaded.changed())
                 .await
                 .map_err(|_| "网页未开始导航。")?
@@ -497,15 +871,18 @@ impl Operation {
             return Ok("导航结束，请使用 read 读取页面。".into());
         }
         if matches!(self, Self::Read { .. }) {
-            let loaded = on_ui(app, |slot| Ok(visible(slot)?.loaded.clone())).await?;
+            let loaded = on_ui(app, move |slot| {
+                Ok(visible_tab(slot, Some(tab))?.loaded.clone())
+            })
+            .await?;
             wait_for_page(loaded).await?;
         }
         let filled = session.filled.as_ref().and_then(|(field, text)| {
             matches!(self, Self::Enter { id } if id == field).then_some(text)
         });
-        let params = serde_json::json!({"op": self, "expected": self.target(session)?, "page": session.page, "filled": filled, "scope": session.scope});
+        let params = serde_json::json!({"op": self, "expected": self.target(session)?, "page": session.page, "filled": filled, "scope": session.scope, "limit": read_chars});
         let script = format!("({})({params})", include_str!("browser.js"));
-        let raw = evaluate(app, script).await?;
+        let raw = evaluate(app, script, Some(tab), None).await?;
         #[derive(Deserialize)]
         struct Output {
             error: Option<String>,
@@ -519,8 +896,13 @@ impl Operation {
             return Err(error);
         }
         let result = output.result.ok_or("没有收到网页操作结果。")?;
-        if matches!(self, Self::Read { .. }) && result.chars().count() > 800 {
-            return Err("网页提取结果超过 800 字符。".into());
+        let result_limit = if matches!(self, Self::Read { part: 0 }) {
+            DEFAULT_READ_CHARS
+        } else {
+            read_chars
+        };
+        if matches!(self, Self::Read { .. }) && result.chars().count() > result_limit {
+            return Err(format!("网页提取结果超过 {result_limit} 字符。"));
         }
         if matches!(self, Self::Read { part: 0 }) {
             session.filled = None;
@@ -537,11 +919,17 @@ impl Operation {
             session.filled = Some((*id, text.clone()));
         } else if matches!(self, Self::Enter { .. }) {
             let page = output.page.ok_or("输入框所在网页地址缺失。")?;
-            *session = Session::default();
-            press_enter(app, page).await?;
+            *session = Session {
+                tab: Some(tab),
+                ..Session::default()
+            };
+            press_enter(app, page, tab).await?;
             return Ok("已按回车，请使用 read 检查结果。".into());
         } else if matches!(self, Self::Click { .. }) {
-            *session = Session::default();
+            *session = Session {
+                tab: Some(tab),
+                ..Session::default()
+            };
         }
         Ok(result)
     }
@@ -555,10 +943,11 @@ mod tests {
     fn detail_reads_require_an_overview_and_a_valid_part() {
         let mut session = Session::default();
         let detail = Operation::parse(r#"{"action":"read","part":2}"#).unwrap();
-        assert!(detail.approval(&session).is_err());
+        assert!(detail.approval(&session, 800).is_err());
         session.page = "https://example.org/".into();
-        let (description, confirm) = detail.approval(&session).unwrap();
+        let (description, confirm) = detail.approval(&session, 2400).unwrap();
         assert!(description.contains("第 2 段") && !confirm);
+        assert!(description.contains("2400 字符"));
         assert!(Operation::parse(r#"{"action":"read","part":-1}"#).is_err());
     }
 
@@ -566,9 +955,9 @@ mod tests {
     fn region_read_explains_its_scope_before_approval() {
         let op = Operation::parse(r#"{"action":"read"}"#).unwrap();
         let mut session = Session::default();
-        assert!(!op.approval(&session).unwrap().0.contains("选中区域"));
+        assert!(!op.approval(&session, 800).unwrap().0.contains("选中区域"));
         session.scope = Some("selection".into());
-        assert!(op.approval(&session).unwrap().0.contains("选中区域"));
+        assert!(op.approval(&session, 800).unwrap().0.contains("选中区域"));
         assert!(Operation::parse(r#"{"action":"read","scope":"page"}"#).is_err());
     }
 
@@ -576,17 +965,17 @@ mod tests {
     fn enter_requires_approval_and_an_input_target() {
         let mut session = Session::default();
         let op = Operation::parse(r#"{"action":"enter","id":1}"#).unwrap();
-        assert!(op.approval(&session).is_err());
+        assert!(op.approval(&session, 800).is_err());
         session.targets.push(Target {
             label: "搜索".into(),
             kind: "input".into(),
             href: String::new(),
         });
         session.filled = Some((1, "什么是 MVR".into()));
-        let (details, confirm) = op.approval(&session).unwrap();
+        let (details, confirm) = op.approval(&session, 800).unwrap();
         assert!(confirm && details.contains("什么是 MVR"));
         session.targets[0].kind = "link".into();
-        assert!(op.approval(&session).is_err());
+        assert!(op.approval(&session, 800).is_err());
     }
 
     #[test]
@@ -600,6 +989,7 @@ mod tests {
             ("submit", "继续", true),
         ] {
             let session = Session {
+                tab: None,
                 scope: None,
                 articles: vec![],
                 page: "https://example.org/".into(),
@@ -611,10 +1001,13 @@ mod tests {
                 }],
             };
             assert_eq!(
-                Operation::Click { id: 1 }.approval(&session).unwrap().1,
+                Operation::Click { id: 1 }
+                    .approval(&session, 800)
+                    .unwrap()
+                    .1,
                 confirm
             );
-            assert!(Operation::Click { id: 2 }.approval(&session).is_err());
+            assert!(Operation::Click { id: 2 }.approval(&session, 800).is_err());
         }
     }
 
@@ -631,5 +1024,18 @@ mod tests {
         assert!(Operation::parse(r#"{"action":"fill","id":1,"text":"a\nb"}"#).is_err());
         assert!(Operation::parse(r#"{"action":"click","id":1,"confirm":false}"#).is_err());
         assert!(Operation::parse(r#"{"action":"script","code":"1"}"#).is_err());
+    }
+
+    #[test]
+    fn new_window_requests_use_web_address_policy() {
+        assert!(popup_address("https://example.org").is_ok());
+        assert!(popup_address("about:blank").is_ok());
+        for url in [
+            "file:///C:/Windows",
+            "https://user@example.org",
+            "javascript:alert(1)",
+        ] {
+            assert!(popup_address(url).is_err());
+        }
     }
 }

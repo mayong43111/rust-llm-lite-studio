@@ -170,6 +170,7 @@ function App() {
   const [collapsed, setSidebarCollapsed] = useState(false)
   const [browserOpen, setBrowserOpen] = useState(false)
   const [region, setRegion] = useState<(RegionStatus & { id: string }) | null>(null)
+  const [regionStarting, setRegionStarting] = useState(false)
   const regionId = useRef('')
   const lastList = useRef<{ answerId: string; scope?: string; context: ListContext } | null>(null)
   const [narrow, setNarrow] = useState(window.innerWidth < 940)
@@ -412,7 +413,7 @@ function App() {
     if (!id) return
     if (action === 'start') {
       regionId.current = id
-      setRegion({ id, state: 'picking' })
+      setRegionStarting(true)
       setChatError('')
     }
     try {
@@ -433,6 +434,8 @@ function App() {
       regionId.current = ''
       setRegion(null)
       setChatError(String(error))
+    } finally {
+      if (action === 'start' && (regionId.current === id || !regionId.current)) setRegionStarting(false)
     }
   }, [setChatError])
 
@@ -460,13 +463,21 @@ function App() {
     else {
       regionId.current = ''
       setRegion(null)
+      setRegionStarting(false)
     }
   }, [browserVisible, activeId, changeRegion])
+
+  const browserTabChanged = useCallback(() => {
+    regionId.current = ''
+    setRegion(null)
+    setRegionStarting(false)
+    lastList.current = null
+  }, [])
 
   async function submit() {
     if (dailyBusy) { setChatError('日报正在生成，请先等待完成或停止日报。'); return }
     const draft = draftsRef.current.find((item) => item.id === activeIdRef.current)
-    if (!draft || !connection || generationRef.current || addingImage || region?.state === 'picking' || (!draft.text.trim() && !draft.attachments.length)) return
+    if (!draft || !connection || generationRef.current || addingImage || regionStarting || region?.state === 'picking' || (!draft.text.trim() && !draft.attachments.length)) return
     const scope = browserVisible ? region?.id : undefined
     if (draft.attachments.length && !connection.vision) { setChatError('当前模型不支持图片，请启用匹配的视觉组件。'); return }
     const input: { role: 'user' | 'assistant'; content: string; attachments?: Attachment[] }[] = []
@@ -506,7 +517,7 @@ function App() {
       const started = performance.now()
       const previous = lastList.current
       const listContext = browserVisible && previous && previous.answerId === draft.messages.at(-1)?.id && previous.scope === scope ? previous.context : undefined
-      const outcome = await agentChat(request.id, payload, options, browserVisible, scope, listContext, (event) => {
+      const outcome = await agentChat(request.id, payload, options, browserVisible, scope, listContext, Number(settings.browserReadChars), (event) => {
         if (event.type === 'progress') setProgress(event.text)
         else if (event.type === 'listContext') lastList.current = { answerId: answer.id, scope, context: event.context }
         else if (event.type === 'delta') updateAnswer((message) => ({ ...message, content: message.content + event.text }))
@@ -718,7 +729,7 @@ function App() {
       </aside>
 
       {desktopAvailable && <BrowserPane visible={browserVisible} collapsed={sidebarCollapsed} close={() => setBrowserOpen(false)}
-        region={region} changeRegion={changeRegion} busy={!!generation} reportUrl={reportUrl} clearReportUrl={setReportUrl} />}
+        region={region} changeRegion={changeRegion} regionStarting={regionStarting} onTabChanged={browserTabChanged} busy={!!generation} reportUrl={reportUrl} clearReportUrl={setReportUrl} />}
       <main className="main-panel" hidden={page !== 'chat'}>
         <header className="topbar">
           <div className="topbar-content content-frame">
@@ -850,7 +861,7 @@ function App() {
                 </div>
                 {generation
                   ? <button className="send-button stopping-button" disabled={stopping} aria-label="停止生成" title="停止生成" onClick={() => void stop()}><Square size={13} fill="currentColor" /></button>
-                  : <button className="send-button" disabled={!connection || addingImage || region?.state === 'picking' || (!active?.text.trim() && !active?.attachments.length)} aria-label={connection ? '发送' : '模型未连接，无法发送'} title={connection ? '发送' : '模型未连接'} onClick={() => void submit()}><ArrowUp size={16} /></button>}
+                  : <button className="send-button" disabled={!connection || addingImage || regionStarting || region?.state === 'picking' || (!active?.text.trim() && !active?.attachments.length)} aria-label={connection ? '发送' : '模型未连接，无法发送'} title={connection ? '发送' : '模型未连接'} onClick={() => void submit()}><ArrowUp size={16} /></button>}
               </div>
             </div>
           </div>

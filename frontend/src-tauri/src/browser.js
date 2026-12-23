@@ -1,6 +1,6 @@
 // Invoked by WebView2 with serialized arguments from browser.rs.
 // oxlint-disable-next-line no-unused-vars
-function operateBrowser({ op, expected, page, filled, scope, report }) {
+function operateBrowser({ op, expected, page, filled, scope, report, limit }) {
   const key = Symbol.for('lite.browser.targets')
   const normalize = (value) => value.replace(/[\s\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim()
   const clean = (value) => normalize(value).slice(0, 96)
@@ -150,9 +150,10 @@ function operateBrowser({ op, expected, page, filled, scope, report }) {
     }
     if (op.part) {
       const text = Array.from([...blocks].join('\n'))
-      const count = Math.ceil(text.length / 760)
+      const chunkSize = limit - 40
+      const count = Math.ceil(text.length / chunkSize)
       if (op.part > count) return { error: `正文共 ${count} 段，没有第 ${op.part} 段。` }
-      return { result: `正文 ${op.part}/${count}\n${text.slice((op.part - 1) * 760, op.part * 760).join('')}` }
+      return { result: `正文 ${op.part}/${count}\n${text.slice((op.part - 1) * chunkSize, op.part * chunkSize).join('')}` }
     }
     if (scope) {
       if (!blocks.size) return { error: '未提取到可读文字，请扩大选区或重新选择。' }

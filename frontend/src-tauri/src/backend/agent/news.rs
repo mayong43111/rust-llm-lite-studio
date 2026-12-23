@@ -238,7 +238,7 @@ impl<'a> Workflow<'a> {
         }
     }
 
-    async fn read(&mut self, items: &[Article]) -> Result<&'static str, String> {
+    async fn read(&mut self, items: &[Article], tab: Option<u64>) -> Result<&'static str, String> {
         let mut summaries = Vec::new();
         for (i, item) in items.iter().enumerate() {
             let id = format!("{}:article:{i}", self.request_id);
@@ -268,7 +268,7 @@ impl<'a> Workflow<'a> {
                 })?;
                 return Ok("cancelled");
             }
-            let text = item.read(self.app).await;
+            let text = item.read(self.app, tab).await;
             let result = match text {
                 Ok(text) => self.digest(split_text(&text), false).await,
                 Err(e) => Err(e),
@@ -357,7 +357,7 @@ impl<'a> Workflow<'a> {
                 self.write(format!("按标题和简介筛选出 {} 篇，尚未打开正文：\n\n{links}\n\n可以继续说“逐篇阅读这些文章并汇总”。",selected.len()))?;
                 urls = Some(selected.into_iter().map(|item| item.url).collect());
             } else {
-                status = self.read(&selected).await?;
+                status = self.read(&selected, session.tab).await?;
             }
         }
         if plan.action != Intent::Read {

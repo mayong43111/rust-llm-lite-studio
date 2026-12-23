@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react'
 import { RotateCcw, Settings2 } from 'lucide-react'
 import { PageTabs } from './PageTabs'
-import { browserProxy, desktopAvailable, saveBrowserProxy, testModelRoutes } from '../backend'
+import { browserProxy, clearBrowserCookies, desktopAvailable, saveBrowserProxy, testModelRoutes } from '../backend'
 import type { BrowserProxy, Connection } from '../backend'
 import { defaultSettings, networkOptions, validateSettings } from '../settings'
 import type { AppSettings } from '../settings'
@@ -33,6 +33,8 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
   const [proxy, setProxy] = useState<BrowserProxy>(defaultBrowserProxy)
   const [proxyError, setProxyError] = useState('')
   const [saving, setSaving] = useState(false)
+  const [clearingCookies, setClearingCookies] = useState(false)
+  const [cookieNotice, setCookieNotice] = useState('')
   useEffect(() => {
     if (!desktopAvailable) return
     void browserProxy().then((config) => {
@@ -43,6 +45,17 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
   function editProxy(change: Partial<BrowserProxy>) {
     setProxy((current) => ({ ...current, ...change }))
     setNotice('')
+  }
+  async function clearCookies() {
+    if (!window.confirm('清除内置浏览器所有网站的 Cookie？这会关闭所有浏览器标签页，网站可能需要重新登录。其他网站数据不会清除。')) return
+    setClearingCookies(true)
+    setCookieNotice('')
+    try {
+      await clearBrowserCookies()
+      setCookieNotice('Cookie 已清除。')
+    } catch (error) {
+      setCookieNotice(`清除 Cookie 失败：${String(error)}`)
+    } finally { setClearingCookies(false) }
   }
   async function save() {
     const error = validateSettings(fields)
@@ -66,7 +79,7 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
     setFields(settings)
   }
   const set = <K extends keyof AppSettings>(key: K, value: AppSettings[K]) => { setNotice(''); setFields((current) => ({ ...current, [key]: value })) }
-  const numberField = (label: string, key: 'temperature' | 'topP' | 'maxTokens' | 'context' | 'threads' | 'layers', min: number, max: number, step: number) =>
+  const numberField = (label: string, key: 'temperature' | 'topP' | 'maxTokens' | 'context' | 'threads' | 'layers' | 'browserReadChars', min: number, max: number, step: number) =>
     <NumberField label={label} value={fields[key]} min={min} max={max} step={step} onChange={(value) => set(key, value)} />
 
   return (
@@ -110,7 +123,7 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
                 {section === 'network' && <>
                   <div className="settings-note">本地问答无需联网。浏览网页请切换到左侧「浏览器」模式。</div>
                   {desktopAvailable && <section className="settings-group">
-                    <div className="section-heading"><div><h2>浏览器代理</h2><p>仅用于内置浏览器。修改后保存将关闭当前网页，重新展开时生效。</p></div></div>
+                    <div className="section-heading"><div><h2>浏览器代理</h2><p>仅用于内置浏览器。修改后保存将关闭所有浏览器标签页，重新展开时生效。</p></div></div>
                     <div className="surface-card">
                       {proxyError && <div className="settings-note" role="alert">{proxyError}</div>}
                       <div className="option-grid">{(['off', 'all', 'auto'] as const).map((mode) => <button key={mode} disabled={saving} className={proxy.mode === mode ? 'selected' : ''} aria-pressed={proxy.mode === mode} onClick={() => editProxy({ mode })}>{proxyModes[mode]}</button>)}</div>
@@ -118,6 +131,16 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
                       {proxy.mode === 'auto' && <label className="field-label">代理域名（含子域名，多个用逗号分隔，其余直连）<input value={proxy.domains} disabled={saving} onChange={(event) => editProxy({ domains: event.target.value })} placeholder="google.com, gstatic.com, googleapis.com" /></label>}
                     </div>
                   </section>}
+                  {desktopAvailable && <section className="settings-group">
+                    <div className="section-heading"><div><h2>浏览器 Cookie</h2><p>默认保留网站 Cookie；清除后可能需要重新登录。</p></div></div>
+                    <div className="surface-card">
+                      <button className="secondary-button" disabled={busy || saving || clearingCookies} onClick={() => void clearCookies()}>{clearingCookies ? '清除中…' : '清除所有 Cookie'}</button>
+                      {cookieNotice && <div className="settings-note" role="status">{cookieNotice}</div>}
+                    </div>
+                  </section>}
+                  <section className="settings-group"><div className="section-heading"><div><h2>网页读取</h2><p>正文按段读取；提高字数可减少分段次数，但会增加单次提供给模型的网页内容。</p></div></div>
+                    <div className="surface-card"><div className="parameter-list">{numberField('网页正文分段字数', 'browserReadChars', 800, 10000, 200)}</div></div>
+                  </section>
                   <section className="settings-group"><div className="section-heading"><div><h2>网络代理</h2><p>用于模型搜索和下载，留空直连。</p></div></div>
                     <div className="surface-card">
                       <div className="network-proxy-fields"><label className="field-label">模型代理<input value={fields.modelProxy} onChange={(event) => set('modelProxy', event.target.value)} placeholder="留空直连" /></label></div>
@@ -147,7 +170,7 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
             {notice && <span className="settings-footnote" role="status">{notice}</span>}
             {section === 'appearance'
               ? <span className="settings-footnote">外观设置立即生效</span>
-              : <><button className="text-button" disabled={saving} onClick={() => { setFields(defaultSettings); setProxy(defaultBrowserProxy); setNotice('') }}><RotateCcw size={14} />恢复默认</button><button className="text-button" disabled={saving} onClick={() => { setFields(settings); setProxy(savedProxy); setNotice('') }}>撤销修改</button><span /><button className="secondary-button" disabled={busy || !settings.modelPath || !settings.enginePath} onClick={onRestart}>重启模型</button><button className="primary-button" disabled={saving} onClick={() => void save()}>保存设置</button></>}
+              : <><button className="text-button" disabled={saving || clearingCookies} onClick={() => { setFields(defaultSettings); setProxy(defaultBrowserProxy); setNotice('') }}><RotateCcw size={14} />恢复默认</button><button className="text-button" disabled={saving || clearingCookies} onClick={() => { setFields(settings); setProxy(savedProxy); setNotice('') }}>撤销修改</button><span /><button className="secondary-button" disabled={busy || clearingCookies || !settings.modelPath || !settings.enginePath} onClick={onRestart}>重启模型</button><button className="primary-button" disabled={saving || clearingCookies} onClick={() => void save()}>保存设置</button></>}
           </div>
         </div>
       </div>

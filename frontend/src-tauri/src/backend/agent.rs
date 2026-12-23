@@ -89,6 +89,7 @@ pub async fn agent_chat(
     browser_open: Option<bool>,
     browser_scope: Option<String>,
     list_context: Option<ListContext>,
+    browser_read_chars: Option<u32>,
     request_id: String,
     messages: Vec<Message>,
     options: InferenceOptions,
@@ -104,6 +105,9 @@ pub async fn agent_chat(
         browser_open
             .unwrap_or(false)
             .then_some((app, browser_scope, list_context)),
+        browser_read_chars
+            .map(|value| value as usize)
+            .unwrap_or(browser::DEFAULT_READ_CHARS),
     )
     .await
 }
@@ -115,7 +119,15 @@ pub(super) async fn run_agent(
     on_event: Channel<AgentEvent>,
     backend: &Backend,
     browser: Option<(tauri::AppHandle, Option<String>, Option<ListContext>)>,
+    browser_read_chars: usize,
 ) -> Result<&'static str, String> {
+    if !(browser::DEFAULT_READ_CHARS..=browser::MAX_READ_CHARS).contains(&browser_read_chars) {
+        return Err(format!(
+            "网页正文分段字数必须在 {} 到 {} 之间。",
+            browser::DEFAULT_READ_CHARS,
+            browser::MAX_READ_CHARS
+        ));
+    }
     validate_messages(&messages)?;
     options.validate()?;
     if request_id.is_empty() || request_id.len() > 128 {
@@ -149,6 +161,9 @@ pub(super) async fn run_agent(
     let reading = scope.is_some();
     let mut browser_session = browser::Session::default();
     browser_session.scope = scope;
+    if let Some(app) = &browser_app {
+        browser_session.tab = Some(browser::active_tab(app).await?);
+    }
     let mut initial_read = false;
     if reading {
         initial_read = true;
@@ -228,7 +243,7 @@ pub(super) async fn run_agent(
         if matches!(action, Action::Browser(_)) && browser_app.is_none() {
             return Err("请先切换到左侧「浏览器」模式。".into());
         }
-        let (details, confirm) = action.approval(&browser_session)?;
+        let (details, confirm) = action.approval(&browser_session, browser_read_chars)?;
         let id = format!("{request_id}:{round}");
         let approved = tokio::select! {
             biased;
@@ -239,7 +254,7 @@ pub(super) async fn run_agent(
             tokio::select! {
                 biased;
                 _ = &mut cancelled => return Ok("cancelled"),
-                result = action.execute(browser_app.as_ref(), &mut browser_session) => match result { Ok(value) => (value, true), Err(error) => (format!("工具执行失败：{error}"), false) },
+                result = action.execute(browser_app.as_ref(), &mut browser_session, browser_read_chars) => match result { Ok(value) => (value, true), Err(error) => (format!("工具执行失败：{error}"), false) },
             }
         } else {
             ("用户拒绝了此工具请求，未执行。".into(), false)
@@ -381,9 +396,13 @@ impl Action {
             Self::Command { .. } => "command",
         }
     }
-    fn approval(&self, session: &browser::Session) -> Result<(String, bool), String> {
+    fn approval(
+        &self,
+        session: &browser::Session,
+        browser_read_chars: usize,
+    ) -> Result<(String, bool), String> {
         let details = match self {
-            Self::Browser(op) => return op.approval(session),
+            Self::Browser(op) => return op.approval(session, browser_read_chars),
             Self::Command { command, directory } => format!(
                 "工作目录：{}\n\nPowerShell 命令：\n{}\n\n批准后将访问并解析工作目录（包括网络路径和链接）。命令拥有当前用户权限，不在沙箱中。",
                 directory.display(),
@@ -396,9 +415,13 @@ impl Action {
         &self,
         app: Option<&tauri::AppHandle>,
         session: &mut browser::Session,
+        browser_read_chars: usize,
     ) -> Result<String, String> {
         match self {
-            Self::Browser(op) => op.execute(app.ok_or("浏览器不可用。")?, session).await,
+            Self::Browser(op) => {
+                op.execute(app.ok_or("浏览器不可用。")?, session, browser_read_chars)
+                    .await
+            }
             Self::Command { command, directory } => command::run(command, directory).await,
         }
     }
@@ -879,7 +902,8 @@ mod tests {
                 InferenceOptions::default(),
                 channel,
                 &backend,
-                None
+                None,
+                browser::DEFAULT_READ_CHARS,
             ),
             action
         );
@@ -962,6 +986,7 @@ mod tests {
             channel,
             backend,
             None,
+            browser::DEFAULT_READ_CHARS,
         );
         tokio::pin!(request);
         let mut rejected = false;

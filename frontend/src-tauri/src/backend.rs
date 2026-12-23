@@ -310,7 +310,16 @@ pub(crate) async fn run_chat(
         }
         Ok(())
     });
-    agent::run_agent(request_id, messages, options, channel, backend, None).await
+    agent::run_agent(
+        request_id,
+        messages,
+        options,
+        channel,
+        backend,
+        None,
+        crate::browser::DEFAULT_READ_CHARS,
+    )
+    .await
 }
 
 #[tauri::command]
