@@ -62,6 +62,75 @@ async fn on_ui<T: Send + 'static>(
     rx.await.map_err(|_| "浏览器窗口已关闭。")?
 }
 
+pub async fn has_web_page(app: &AppHandle) -> Result<bool, String> {
+    on_ui(app, |slot| {
+        let url = visible(slot)?.view.url().map_err(display_error)?;
+        Ok(url.starts_with("https://") || url.starts_with("http://"))
+    })
+    .await
+}
+
+async fn evaluate(app: &AppHandle, script: String) -> Result<String, String> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    on_ui(app, move |slot| {
+        let pane = visible(slot)?;
+        if !*pane.loaded.borrow() {
+            return Err("网页正在加载，请稍后重试。".into());
+        }
+        address(&pane.view.url().map_err(display_error)?)?;
+        pane.view
+            .evaluate_script_with_callback(&script, move |value| {
+                let _ = tx.try_send(value);
+            })
+            .map_err(display_error)
+    })
+    .await?;
+    let raw = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .map_err(|_| "网页操作超时。")?
+        .ok_or("网页已关闭。")?;
+    if raw.len() > 128 * 1024 {
+        return Err("网页返回内容过大。".into());
+    }
+    Ok(raw)
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegionAction {
+    Start,
+    Status,
+    Parent,
+    Clear,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum RegionStatus {
+    Idle,
+    Picking,
+    Selected { tag: String, parent: bool },
+}
+
+#[tauri::command]
+pub async fn browser_region(
+    app: AppHandle,
+    action: RegionAction,
+    id: String,
+) -> Result<RegionStatus, String> {
+    let script = if matches!(action, RegionAction::Status) {
+        let id = serde_json::json!(id);
+        format!(
+            "(() => {{ const r = window[Symbol.for('lite.browser.region')]; return r?.id === {id} ? r.status() : {{state:'idle'}} }})()"
+        )
+    } else {
+        let args = serde_json::json!([action, id]);
+        format!("({})(...{args})", include_str!("picker.js"))
+    };
+    let raw = evaluate(&app, script).await?;
+    serde_json::from_str(&raw).map_err(|_| "当前网页不能选取区域，请刷新后重试。".into())
+}
+
 #[tauri::command]
 pub fn browser_expand(window: tauri::WebviewWindow) -> Result<(), String> {
     if window.is_maximized().map_err(display_error)? {
@@ -103,6 +172,9 @@ pub async fn browser_layout(
     on_ui(&app, move |slot| {
         let Some(b) = bounds else {
             if let Some(pane) = slot {
+                pane.view
+                    .evaluate_script("window[Symbol.for('lite.browser.region')]?.clear()")
+                    .map_err(display_error)?;
                 pane.visible = false;
                 pane.view.set_visible(false).map_err(display_error)?;
             }
@@ -160,15 +232,29 @@ pub async fn browser_layout(
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Operation {
-    Open { url: String },
+    Open {
+        url: String,
+    },
     Back,
     Forward,
     Reload,
-    Read,
-    Click { id: usize },
-    Fill { id: usize, text: String },
-    Enter { id: usize },
-    Scroll { pixels: i32 },
+    Read {
+        #[serde(default)]
+        part: u32,
+    },
+    Click {
+        id: usize,
+    },
+    Fill {
+        id: usize,
+        text: String,
+    },
+    Enter {
+        id: usize,
+    },
+    Scroll {
+        pixels: i32,
+    },
 }
 
 fn visible(slot: &mut Option<Pane>) -> Result<&mut Pane, String> {
@@ -214,10 +300,42 @@ impl Target {
     }
 }
 
+#[derive(Deserialize, Clone)]
+pub struct Article {
+    pub title: String,
+    pub url: String,
+    pub preview: String,
+}
+
+impl Article {
+    pub async fn read(&self, app: &AppHandle) -> Result<String, String> {
+        let url = address(&self.url)?;
+        Operation::Open { url: url.clone() }
+            .execute(app, &mut Session::default())
+            .await?;
+        #[derive(Deserialize)]
+        struct Page {
+            url: String,
+            text: String,
+        }
+        let raw = evaluate(app, format!("({})()", include_str!("article.js"))).await?;
+        let page: Page = serde_json::from_str(&raw).map_err(|_| "无法提取文章正文。")?;
+        if page.url.split('#').next() != Some(url.as_str()) {
+            return Err("页面发生跳转或已改变，未使用其内容。".into());
+        }
+        if page.text.trim().is_empty() {
+            return Err("未找到可读正文，可能是视频、登录页或加载失败。".into());
+        }
+        Ok(page.text)
+    }
+}
+
 #[derive(Default)]
 pub struct Session {
+    pub scope: Option<String>,
+    pub articles: Vec<Article>,
     targets: Vec<Target>,
-    page: String,
+    pub page: String,
     filled: Option<(usize, String)>,
 }
 
@@ -316,7 +434,18 @@ impl Operation {
             Self::Back => "后退".into(),
             Self::Forward => "前进".into(),
             Self::Reload => "刷新网页".into(),
-            Self::Read => "读取当前网页文字、链接和可操作元素，交给本地模型。".into(),
+            Self::Read { part: 0 } if session.scope.is_some() => {
+                "仅提取选中区域。列表会收集标题、简介和链接，分组交给本地模型（每组最多 800 字符）。".into()
+            }
+            Self::Read { part: 0 } => {
+                "提取网页提要和可操作元素。列表会收集标题、简介和链接，分组交给本地模型（每组最多 800 字符）。".into()
+            }
+            Self::Read { part } => {
+                if session.page.is_empty() {
+                    return Err("请先读取当前网页提要。".into());
+                }
+                format!("读取当前网页正文第 {part} 段（最多 800 字符）。")
+            }
             Self::Scroll { pixels } => format!("滚动网页：{pixels} px"),
             Self::Click { .. } if confirm => "确认发送或提交表单（可能向网站发送数据）".into(),
             Self::Click { .. } => "点击网页元素".into(),
@@ -366,65 +495,43 @@ impl Operation {
             wait_for_page(loaded).await?;
             return Ok("导航结束，请使用 read 读取页面。".into());
         }
-        if matches!(self, Self::Read) {
+        if matches!(self, Self::Read { .. }) {
             let loaded = on_ui(app, |slot| Ok(visible(slot)?.loaded.clone())).await?;
             wait_for_page(loaded).await?;
         }
         let filled = session.filled.as_ref().and_then(|(field, text)| {
             matches!(self, Self::Enter { id } if id == field).then_some(text)
         });
-        let params = serde_json::json!({"op": self, "expected": self.target(session)?, "page": session.page, "filled": filled});
+        let params = serde_json::json!({"op": self, "expected": self.target(session)?, "page": session.page, "filled": filled, "scope": session.scope});
         let script = format!("({})({params})", include_str!("browser.js"));
-        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-        on_ui(app, move |slot| {
-            let pane = visible(slot)?;
-            if !*pane.loaded.borrow() {
-                return Err("网页正在加载，请稍后重试。".into());
-            }
-            address(&pane.view.url().map_err(display_error)?)?;
-            pane.view
-                .evaluate_script_with_callback(&script, move |value| {
-                    let _ = tx.try_send(value);
-                })
-                .map_err(display_error)
-        })
-        .await?;
-        let raw = tokio::time::timeout(Duration::from_secs(5), rx.recv())
-            .await
-            .map_err(|_| "网页操作超时。")?
-            .ok_or("网页已关闭。")?;
+        let raw = evaluate(app, script).await?;
         #[derive(Deserialize)]
         struct Output {
             error: Option<String>,
             result: Option<String>,
             targets: Option<Vec<Target>>,
             page: Option<String>,
-        }
-        if raw.len() > 128 * 1024 {
-            return Err("网页返回内容过大。".into());
+            articles: Option<Vec<Article>>,
         }
         let output: Output = serde_json::from_str(&raw).map_err(|_| "网页已变化或无法读取。")?;
         if let Some(error) = output.error {
             return Err(error);
         }
-        let mut result = output.result.ok_or("没有收到网页操作结果。")?;
-        if matches!(self, Self::Read) {
+        let result = output.result.ok_or("没有收到网页操作结果。")?;
+        if matches!(self, Self::Read { .. }) && result.chars().count() > 800 {
+            return Err("网页提取结果超过 800 字符。".into());
+        }
+        if matches!(self, Self::Read { part: 0 }) {
             session.filled = None;
             session.page = output.page.ok_or("网页地址缺失。")?;
             session.targets = output.targets.ok_or("网页元素缺失。")?;
-            let mut remaining = 1200usize;
-            for (i, t) in session.targets.iter().enumerate() {
-                let href = t.href.split(['?', '#']).next().unwrap_or_default();
-                let link = href.chars().take(80).collect::<String>();
-                let suffix = if link == t.href { "" } else { "…" };
-                let row = format!("\n[{}] {} {} {link}{suffix}", i + 1, t.kind, t.label);
-                let Some(left) = remaining.checked_sub(row.chars().count()) else {
-                    session.targets.truncate(i);
-                    break;
-                };
-                remaining = left;
-                result.push_str(&row);
-            }
+            session.articles = output.articles.unwrap_or_default();
+            session.articles.retain(|item| {
+                !item.title.trim().is_empty()
+                    && item.title.chars().count() <= 96
+                    && item.preview.chars().count() <= 96
+                    && address(&item.url).is_ok()
+            });
         } else if let Self::Fill { id, text } = self {
             session.filled = Some((*id, text.clone()));
         } else if matches!(self, Self::Enter { .. }) {
@@ -442,6 +549,27 @@ impl Operation {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_reads_require_an_overview_and_a_valid_part() {
+        let mut session = Session::default();
+        let detail = Operation::parse(r#"{"action":"read","part":2}"#).unwrap();
+        assert!(detail.approval(&session).is_err());
+        session.page = "https://example.org/".into();
+        let (description, confirm) = detail.approval(&session).unwrap();
+        assert!(description.contains("第 2 段") && !confirm);
+        assert!(Operation::parse(r#"{"action":"read","part":-1}"#).is_err());
+    }
+
+    #[test]
+    fn region_read_explains_its_scope_before_approval() {
+        let op = Operation::parse(r#"{"action":"read"}"#).unwrap();
+        let mut session = Session::default();
+        assert!(!op.approval(&session).unwrap().0.contains("选中区域"));
+        session.scope = Some("selection".into());
+        assert!(op.approval(&session).unwrap().0.contains("选中区域"));
+        assert!(Operation::parse(r#"{"action":"read","scope":"page"}"#).is_err());
+    }
 
     #[test]
     fn enter_requires_approval_and_an_input_target() {
@@ -471,6 +599,8 @@ mod tests {
             ("submit", "继续", true),
         ] {
             let session = Session {
+                scope: None,
+                articles: vec![],
                 page: "https://example.org/".into(),
                 filled: None,
                 targets: vec![Target {

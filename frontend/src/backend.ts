@@ -12,7 +12,10 @@ export type ModelRepo = { provider: 'HuggingFace' | 'ModelScope'; id: string; re
 export type Catalog = { Results: [string, string[]] } | { Details: ModelRepo }
 export type DownloadTask = { id: string; plan: { id: string; files: ModelFile[] }; state: string; message: string }
 export type RemovalPreview = { description: string; hideOnly: boolean }
+export type ListContext = { page: string; urls: string[] | null }
 export type AgentEvent =
+  | { type: 'progress'; text: string }
+  | { type: 'listContext'; context: ListContext }
   | { type: 'delta'; text: string }
   | { type: 'usage'; tokens: number | null; speed: number | null }
   | { type: 'approval'; id: string; kind: 'command' | 'browser'; details: string; confirm: boolean }
@@ -24,6 +27,8 @@ export function projectorForModel(model: LocalModel, settings: { modelPath: stri
 
 export const desktopAvailable = isTauri()
 
+export const confirmChatAction = (message: string) => invoke<boolean>('confirm_chat_action', { message })
+
 export async function captureRegion(): Promise<Blob | null> {
   const png = await invoke<ArrayBuffer>('capture_region')
   return png.byteLength ? new Blob([png], { type: 'image/png' }) : null
@@ -34,11 +39,15 @@ export function connectLocal(port: number): Promise<Connection> {
 }
 export const currentConnection = (): Promise<Connection | null> => invoke('current_connection')
 
-export function agentChat(requestId: string, messages: ChatInput[], options: InferenceOptions, browserOpen: boolean, onEvent: (event: AgentEvent) => void): Promise<'completed' | 'cancelled'> {
+export function agentChat(requestId: string, messages: ChatInput[], options: InferenceOptions, browserOpen: boolean, browserScope: string | undefined, listContext: ListContext | undefined, onEvent: (event: AgentEvent) => void): Promise<'completed' | 'cancelled'> {
   const channel = new Channel<AgentEvent>()
   channel.onmessage = onEvent
-  return invoke('agent_chat', { requestId, messages, options, browserOpen, onEvent: channel })
+  return invoke('agent_chat', { requestId, messages, options, browserOpen, browserScope, listContext, onEvent: channel })
 }
+
+export type RegionStatus = { state: 'idle' } | { state: 'picking' } | { state: 'selected'; tag: string; parent: boolean }
+export const browserRegion = (action: 'start' | 'status' | 'parent' | 'clear', id: string) =>
+  invoke<RegionStatus>('browser_region', { action, id })
 
 export const expandBrowser = () => invoke<void>('browser_expand')
 export type BrowserProxy = { mode: 'off' | 'all' | 'auto'; address: string; domains: string }

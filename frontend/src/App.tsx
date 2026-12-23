@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 import {
@@ -28,10 +28,11 @@ import {
 } from 'lucide-react'
 import { ConsolePage } from './pages/ConsolePage'
 import { BrowserPane } from './BrowserPane'
+import { browserRegion, navigateBrowser, type ListContext, type RegionStatus } from './backend'
 import { ModelsPage } from './pages/ModelsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import type { SettingsSection } from './pages/SettingsPage'
-import { agentChat, captureRegion, connectLocal, currentConnection, defaultEngine, desktopAvailable, expandBrowser, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
+import { agentChat, captureRegion, confirmChatAction, connectLocal, currentConnection, defaultEngine, desktopAvailable, expandBrowser, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
 import type { ChatInput, Connection, LocalModel } from './backend'
 import { defaultSettings, loadSettings, SETTINGS_KEY, validateSettings } from './settings'
 import type { AppSettings } from './settings'
@@ -166,6 +167,9 @@ function App() {
   const [page, setPage] = useState<Page>('chat')
   const [collapsed, setSidebarCollapsed] = useState(false)
   const [browserOpen, setBrowserOpen] = useState(false)
+  const [region, setRegion] = useState<(RegionStatus & { id: string }) | null>(null)
+  const regionId = useRef('')
+  const lastList = useRef<{ answerId: string; scope?: string; context: ListContext } | null>(null)
   const [narrow, setNarrow] = useState(window.innerWidth < 940)
   const browserVisible = browserOpen && page === 'chat'
   const sidebarCollapsed = collapsed || (browserVisible && narrow)
@@ -193,6 +197,7 @@ function App() {
   const [images, setImages] = useState<Record<string, string>>({})
   const [addingImage, setAddingImage] = useState(false)
   const [generation, setGeneration] = useState<Generation | null>(null)
+  const [progress, setProgress] = useState('')
   const [allowAll, setAllowAll] = useState(false)
   const allowedDraft = useRef<string | null>(null)
   const [approvalBusy, setApprovalBusy] = useState<string | null>(null)
@@ -268,8 +273,19 @@ function App() {
     if (element && followMessages.current) element.scrollTop = element.scrollHeight
   }, [activeId, active?.messages])
 
-  function setApprovalMode(allow: boolean) {
-    if (allow && !window.confirm('允许当前会话自动运行 PowerShell 命令和浏览器操作？按回车、标准表单提交和可识别的发送、发布按钮仍需确认。其他点击和填写也可能发送数据。命令拥有当前用户权限，无沙箱，可修改或删除文件、联网发送数据。切换会话或重启后恢复手动审批。')) return
+  async function confirmAction(message: string) {
+    if (!browserVisible) return window.confirm(message)
+    try { return await confirmChatAction(message) }
+    catch (error) {
+      setChatError(`无法显示确认窗口：${String(error)}`)
+      return false
+    }
+  }
+
+  async function setApprovalMode(allow: boolean) {
+    const id = activeIdRef.current
+    if (allow && !await confirmAction('允许当前会话自动运行 PowerShell 命令和浏览器操作？按回车、标准表单提交和可识别的发送、发布按钮仍需确认。其他点击和填写也可能发送数据。命令拥有当前用户权限，无沙箱，可修改或删除文件、联网发送数据。切换会话或重启后恢复手动审批。')) return
+    if (allow && (id !== activeIdRef.current || generationRef.current)) return
     allowedDraft.current = allow ? activeIdRef.current : null
     setAllowAll(allow)
   }
@@ -387,12 +403,69 @@ function App() {
     }
   }
 
+  const changeRegion = useCallback(async (action: Parameters<typeof browserRegion>[0], previous?: RegionStatus['state']) => {
+    const id = action === 'start' ? crypto.randomUUID() : regionId.current
+    if (!id) return
+    if (action === 'start') {
+      regionId.current = id
+      setRegion({ id, state: 'picking' })
+      setChatError('')
+    }
+    try {
+      const result = await browserRegion(action, id)
+      if (regionId.current !== id) return
+      if (result.state === 'idle') {
+        regionId.current = ''
+        setRegion(null)
+        if (previous === 'selected' && !generationRef.current) setChatError('网页选区已取消或失效。')
+      } else if (previous === result.state) {
+        return
+      } else {
+        setRegion({ id, ...result })
+        if (result.state === 'selected' && action === 'status') inputRef.current?.focus()
+      }
+    } catch (error) {
+      if (regionId.current !== id) return
+      regionId.current = ''
+      setRegion(null)
+      setChatError(String(error))
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!region) return
+    let polling = false
+    const timer = window.setInterval(async () => {
+      if (polling || regionId.current !== region.id) return
+      polling = true
+      await changeRegion('status', region.state)
+      polling = false
+    }, region.state === 'picking' ? 180 : 1000)
+    function escape(event: KeyboardEvent) {
+      if (event.key === 'Escape' && !generationRef.current) void changeRegion('clear')
+    }
+    window.addEventListener('keydown', escape)
+    return () => {
+      window.clearInterval(timer)
+      window.removeEventListener('keydown', escape)
+    }
+  }, [region, changeRegion])
+
+  useEffect(() => {
+    if (regionId.current && browserVisible) void changeRegion('clear')
+    else {
+      regionId.current = ''
+      setRegion(null)
+    }
+  }, [browserVisible, activeId, changeRegion])
+
   async function submit() {
     const draft = draftsRef.current.find((item) => item.id === activeIdRef.current)
-    if (!draft || !connection || generationRef.current || addingImage || (!draft.text.trim() && !draft.attachments.length)) return
+    if (!draft || !connection || generationRef.current || addingImage || region?.state === 'picking' || (!draft.text.trim() && !draft.attachments.length)) return
+    const scope = browserVisible ? region?.id : undefined
     if (draft.attachments.length && !connection.vision) { setChatError('当前模型不支持图片，请启用匹配的视觉组件。'); return }
     const input: { role: 'user' | 'assistant'; content: string; attachments?: Attachment[] }[] = []
-    for (let i = 0; i + 1 < draft.messages.length; i += 2) {
+    for (let i = 0; !scope && i + 1 < draft.messages.length; i += 2) {
       const question = draft.messages[i]
       const answer = draft.messages[i + 1]
       if (question.role === 'user' && answer.role === 'assistant' && answer.status === 'complete') {
@@ -426,10 +499,15 @@ function App() {
         temperature: Number(settings.temperature), topP: Number(settings.topP), maxTokens: Number(settings.maxTokens),
       }
       const started = performance.now()
-      const outcome = await agentChat(request.id, payload, options, browserVisible, (event) => {
-        if (event.type === 'delta') updateAnswer((message) => ({ ...message, content: message.content + event.text }))
+      const previous = lastList.current
+      const listContext = browserVisible && previous && previous.answerId === draft.messages.at(-1)?.id && previous.scope === scope ? previous.context : undefined
+      const outcome = await agentChat(request.id, payload, options, browserVisible, scope, listContext, (event) => {
+        if (event.type === 'progress') setProgress(event.text)
+        else if (event.type === 'listContext') lastList.current = { answerId: answer.id, scope, context: event.context }
+        else if (event.type === 'delta') updateAnswer((message) => ({ ...message, content: message.content + event.text }))
         else if (event.type === 'usage') updateAnswer((message) => ({ ...message, tokens: event.tokens, speed: event.speed }))
         else if (event.type === 'approval') {
+          setProgress('')
           if (generationRef.current?.id !== request.id) return
           const step: AgentStep = { id: event.id, kind: event.kind, details: event.details, status: 'pending' }
           updateAnswer((message) => ({ ...message, steps: [...(message.steps ?? []), step] }))
@@ -446,6 +524,7 @@ function App() {
       if (inserted) updateAnswer((message) => ({ ...message, steps: message.steps?.map((step) => step.status === 'pending' || step.status === 'running' ? { ...step, status: 'interrupted' } : step) }))
       generationRef.current = null
       setGeneration(null)
+      setProgress('')
       setStopping(false)
       setApprovalBusy(null)
     }
@@ -541,10 +620,10 @@ function App() {
     requestAnimationFrame(() => inputRef.current?.focus())
   }
 
-  function deleteDraft(id: string, clearCurrent = false) {
+  async function deleteDraft(id: string, clearCurrent = false) {
+    if (!await confirmAction(clearCurrent ? '清空当前会话的消息、草稿和附件？此操作无法撤销，其他会话不受影响。' : '删除这条对话？')) return
     if (generationRef.current?.draftId === id) return
     if (clearCurrent && (id !== activeIdRef.current || addingImageRef.current)) return
-    if (!window.confirm(clearCurrent ? '清空当前会话的消息、草稿和附件？此操作无法撤销，其他会话不受影响。' : '删除这条对话？')) return
     const remaining = draftsRef.current.filter((draft) => draft.id !== id)
     const removed = draftsRef.current.find((draft) => draft.id === id)
     if (clearCurrent || remaining.length === 0) {
@@ -630,7 +709,8 @@ function App() {
         </div>
       </aside>
 
-      {desktopAvailable && <BrowserPane visible={browserVisible} collapsed={sidebarCollapsed} close={() => setBrowserOpen(false)} />}
+      {desktopAvailable && <BrowserPane visible={browserVisible} collapsed={sidebarCollapsed} close={() => setBrowserOpen(false)}
+        region={region} changeRegion={changeRegion} busy={!!generation} />}
       <main className="main-panel" hidden={page !== 'chat'}>
         <header className="topbar">
           <div className="topbar-content content-frame">
@@ -671,7 +751,15 @@ function App() {
                 <div className="message-author">{message.role === 'user' ? '你' : 'Lite 助手'}</div>
                 {!!message.attachments?.length && <div className="message-images">{message.attachments.map((item) => images[item.id] && <img key={item.id} src={images[item.id]} alt={item.name} />)}</div>}
                 <div className="message-content">{message.role === 'assistant' && message.content
-                  ? <Markdown remarkPlugins={[remarkGfm]} components={{ table: ({ children, ...props }) => <div className="markdown-table"><table {...props}>{children}</table></div>, img: ({ alt }) => <span>{alt ? `[图片：${alt}]` : '[图片]'}</span> }}>{message.content}</Markdown>
+                  ? <Markdown remarkPlugins={[remarkGfm]} components={{
+                    table: ({ children, ...props }) => <div className="markdown-table"><table {...props}>{children}</table></div>,
+                    img: ({ alt }) => <span>{alt ? `[图片：${alt}]` : '[图片]'}</span>,
+                    a: ({ href, children }) => <a href={href} onClick={(e) => {
+                      if (!browserVisible || !href || !/^https?:\/\//i.test(href)) return
+                      e.preventDefault()
+                      void navigateBrowser({ action: 'open', url: href }).catch((error) => setChatError(String(error)))
+                    }}>{children}</a>,
+                  }}>{message.content}</Markdown>
                   : message.content || (message.status === 'streaming' ? '正在等待回复…' : '')}</div>
                 {!!message.steps?.length && <div className="agent-steps">{message.steps.map((step) => <section className="agent-step" key={step.id}>
                   <strong>{({ command: '命令执行', search: '网页搜索', browser: '浏览器' })[step.kind]} · {({ pending: '等待审批', running: '执行中', completed: '已完成', failed: '执行失败', rejected: '已拒绝', interrupted: '已中断' } as const)[step.status]}</strong>
@@ -699,6 +787,7 @@ function App() {
             {connectionError && <div className="storage-error" role="alert">{connectionError}</div>}
             {loadingModelPath && <div className="runtime-loading" role="status"><LoaderCircle className="loading-icon" size={15} /><span title={loadingModelPath}>正在加载模型：{loadingModelName}，请稍候…</span></div>}
             {generation && generation.draftId !== activeId && <div className="generation-notice">其他对话正在生成回复</div>}
+            {generation?.draftId === activeId && progress && <div className="generation-notice" role="status">{progress}</div>}
             <div className="composer">
               {!!active?.attachments.length && <div className="composer-attachments">{active.attachments.map((item) => <div className="attachment-preview" key={item.id}>
                 {images[item.id] && <img src={images[item.id]} alt={item.name} />}
@@ -714,7 +803,7 @@ function App() {
                     void submit()
                   }
                 }}
-                placeholder="输入你的问题..."
+                placeholder={region?.state === 'selected' ? '针对选中区域提问…' : '输入你的问题...'}
                 aria-label="输入你的问题"
                 rows={2}
               />
@@ -737,8 +826,8 @@ function App() {
                     <div className="model-menu">
                       <div className="model-menu-title">本地模型</div>
                       {!models.length && <div className="model-menu-empty">{desktopAvailable ? '尚未发现本地模型' : '请在桌面程序中使用本地模型'}</div>}
-                      {models.map((model) => <button key={model.path} disabled={connecting || !!generation} title={displayPath(model.path)} onClick={() => {
-                        if (connection && !window.confirm('启动所选模型？本应用启动的模型将被停止；外部服务不会被停止。')) return
+                      {models.map((model) => <button key={model.path} disabled={connecting || !!generation} title={displayPath(model.path)} onClick={async () => {
+                        if (connection && !await confirmAction('启动所选模型？本应用启动的模型将被停止；外部服务不会被停止。')) return
                         if (modelPickerRef.current) modelPickerRef.current.open = false
                         void start(model.path, { ...settings, projectorPath: projectorForModel(model, settings) })
                       }}>{model.name}</button>)}
@@ -753,7 +842,7 @@ function App() {
                 </div>
                 {generation
                   ? <button className="send-button stopping-button" disabled={stopping} aria-label="停止生成" title="停止生成" onClick={() => void stop()}><Square size={13} fill="currentColor" /></button>
-                  : <button className="send-button" disabled={!connection || addingImage || (!active?.text.trim() && !active?.attachments.length)} aria-label={connection ? '发送' : '模型未连接，无法发送'} title={connection ? '发送' : '模型未连接'} onClick={() => void submit()}><ArrowUp size={16} /></button>}
+                  : <button className="send-button" disabled={!connection || addingImage || region?.state === 'picking' || (!active?.text.trim() && !active?.attachments.length)} aria-label={connection ? '发送' : '模型未连接，无法发送'} title={connection ? '发送' : '模型未连接'} onClick={() => void submit()}><ArrowUp size={16} /></button>}
               </div>
             </div>
           </div>

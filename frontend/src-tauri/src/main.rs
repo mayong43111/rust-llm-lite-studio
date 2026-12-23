@@ -14,6 +14,33 @@ mod settings;
 
 use tauri::Manager;
 
+#[tauri::command]
+async fn confirm_chat_action(window: tauri::Window, message: String) -> Result<bool, String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        IDCANCEL, IDOK, MB_DEFBUTTON2, MB_ICONWARNING, MB_OKCANCEL, MessageBoxW,
+    };
+    use windows::core::{HSTRING, w};
+
+    // An owned modal window sits above both sibling WebView2 surfaces.
+    tauri::async_runtime::spawn_blocking(move || {
+        let owner = window.hwnd().map_err(|e| e.to_string())?;
+        match unsafe {
+            MessageBoxW(
+                Some(owner),
+                &HSTRING::from(message),
+                w!("Lite 助手"),
+                MB_OKCANCEL | MB_ICONWARNING | MB_DEFBUTTON2,
+            )
+        } {
+            IDOK => Ok(true),
+            IDCANCEL => Ok(false),
+            _ => Err(windows::core::Error::from_thread().to_string()),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg(target_os = "windows")]
 fn fit_dimension(inner: u32, outer: u32, minimum: u32, work_area: u32) -> u32 {
     let frame = outer.saturating_sub(inner);
@@ -72,8 +99,10 @@ fn main() {
         .manage(runtime::Runtime::default())
         .manage(catalog::Downloads::default())
         .invoke_handler(tauri::generate_handler![
+            confirm_chat_action,
             screenshot::capture_region,
             browser::browser_layout,
+            browser::browser_region,
             browser::browser_navigate,
             browser::browser_expand,
             browser::proxy::browser_proxy,

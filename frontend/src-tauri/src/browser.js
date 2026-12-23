@@ -1,8 +1,9 @@
 // Invoked by WebView2 with serialized arguments from browser.rs.
 // oxlint-disable-next-line no-unused-vars
-function operateBrowser({ op, expected, page, filled }) {
+function operateBrowser({ op, expected, page, filled, scope }) {
   const key = Symbol.for('lite.browser.targets')
-  const clean = (value) => value.replace(/[\s\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim().slice(0, 96)
+  const normalize = (value) => value.replace(/[\s\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim()
+  const clean = (value) => normalize(value).slice(0, 96)
   function describe(el) {
     if (!el?.isConnected || !el.getClientRects().length || el.matches(':disabled,[aria-disabled=true], [inert] *') ||
         el.parentElement?.closest('button,[role=button],a[href]') ||
@@ -32,28 +33,146 @@ function operateBrowser({ op, expected, page, filled }) {
     return { kind, label, href }
   }
   if (op.action === 'read') {
+    if (op.part && page !== location.href) return { error: '请先读取当前网页提要。' }
+    const region = scope && window[Symbol.for('lite.browser.region')]
+    let root = scope ? region?.element : document.querySelector('main,[role=main],#b_results,div#search') || document.body
+    if (scope && (region?.id !== scope || !root?.isConnected || !root.getClientRects().length)) {
+      return { error: '网页选区已失效，请重新选取区域。' }
+    }
+    const noise = 'nav,footer,aside,[role=navigation],[role=banner],[aria-hidden=true],[hidden],.ad,.ads,.advertisement'
+    const articles = []
+    const urls = new Set()
+    function collect(container) {
+      for (const a of container.querySelectorAll('a[href]')) {
+        const target = describe(a)
+        if (target?.kind !== 'link' || target.label.length < 6 || a.closest(noise) ||
+            a.username || a.password || a.origin + a.pathname + a.search === location.origin + location.pathname + location.search) continue
+        const url = target.href.split('#')[0]
+        if (urls.has(url)) continue
+        urls.add(url)
+        const card = a.closest('li,article,[role=listitem]')
+        const preview = card && container.contains(card) && card.querySelector('p,.summary,.description')
+        articles.push({ title: target.label, url, preview: preview ? clean(preview.innerText) : '' })
+      }
+    }
+    if (!scope && location.pathname !== '/search') {
+      const article = root.querySelector('[itemprop=articleBody],.article-content,.article_content,.left_zw,article')
+      if (article && root.querySelectorAll('article').length <= 1 && article.querySelectorAll('p').length >= 3) {
+        root = article
+      } else {
+        let best = 1
+        for (const list of root.querySelectorAll('ul,ol,[role=list],.news-list,.news_list,.content_list')) {
+          if (list.closest(noise) || !list.getClientRects().length) continue
+          const count = [...list.querySelectorAll('a[href]')].filter(a => clean(a.innerText).length >= 8).length
+          if (count > best) {
+            best = count
+            root = list
+          }
+        }
+        if (best > 1 || root.querySelectorAll('article').length >= 2) collect(root)
+      }
+    } else if (scope) {
+      collect(root)
+    }
+    const newsList = articles.length >= 2
+    const headings = 'h1,h2,h3,h4,[role=heading]'
+    const blocks = new Set()
+    const links = []
+    const lines = []
     const elements = []
     const targets = []
-    for (const el of document.querySelectorAll('a[href],button,input,textarea,[role=button]')) {
-      if (el.getBoundingClientRect().bottom < 0) continue
+    const labels = new Set()
+    let remaining = 800
+    function add(text) {
+      if (!text || text.length + 1 > remaining) return false
+      lines.push(text)
+      remaining -= text.length + 1
+      return true
+    }
+    function addTarget(el, headline = false) {
+      if (targets.length >= 16 || el.getBoundingClientRect().bottom < 0) return
       const target = describe(el)
-      if (!target) continue
-      if (target.kind === 'input') {
-        elements.unshift(el)
-        targets.unshift(target)
-      } else {
+      if (!target || labels.has(target.label)) return
+      if (add(`[${targets.length + 1}] ${target.kind} ${headline ? '标题：' : ''}${target.label}`)) {
+        labels.add(target.label)
         elements.push(el)
         targets.push(target)
       }
-      if (targets.length === 50) break
+    }
+    if (!op.part && !scope) {
+      add(`${clean(document.title)} · ${location.hostname.slice(0, 64)}`)
+      if (newsList) add('独立新闻标题（仅有标题，未读正文；每条对应一个编号）')
+      for (const el of document.querySelectorAll('input,textarea')) {
+        addTarget(el)
+        if (targets.length >= 3) break
+      }
+      for (const el of document.querySelectorAll('button,[role=button]')) {
+        if (!el.closest(noise)) addTarget(el)
+        if (remaining < 560 || targets.length >= 5) break
+      }
+    }
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+    const seen = new Set()
+    let size = 0
+    while (walker.nextNode()) {
+      const node = walker.currentNode
+      if (!node.data.trim()) continue
+      const parent = node.parentElement
+      const group = parent.closest(`${headings},p,a[href],pre,blockquote,tr`)
+      const el = group && root.contains(group) ? group : parent
+      if (seen.has(el) || parent.closest('script,style,noscript,button,textarea,select,[hidden],[aria-hidden=true]') ||
+          (!scope && parent.closest(noise))) continue
+      if (!el.getClientRects().length || getComputedStyle(el).visibility !== 'visible') continue
+      if (!scope && !op.part && el.getBoundingClientRect().bottom < 0) continue
+      const grouped = el.matches(`${headings},p,a[href],pre,blockquote,tr`)
+      if (grouped) seen.add(el)
+      const text = normalize((grouped ? el.innerText : node.data).slice(0, 64000))
+      if (!text || blocks.has(text)) continue
+      blocks.add(text)
+      size += text.length
+      if (scope && !op.part) {
+        if (el.matches(headings) || (el.matches('a[href]') && text.length >= 8)) {
+          add(`标题：${clean(text)}`)
+          labels.add(clean(text))
+        }
+      } else if (!op.part) {
+        const link = el.closest('a[href]') || el.querySelector('a[href]')
+        if (el.closest(headings) || link && text.length >= 10) {
+          if (link) addTarget(link, newsList)
+          if (!labels.has(clean(text))) add(newsList ? `标题：${clean(text)}` : clean(text))
+        } else if (link) links.push(link)
+      }
+      if (blocks.size >= 500 || size >= 64000) break
+    }
+    if (op.part) {
+      const text = Array.from([...blocks].join('\n'))
+      const count = Math.ceil(text.length / 760)
+      if (op.part > count) return { error: `正文共 ${count} 段，没有第 ${op.part} 段。` }
+      return { result: `正文 ${op.part}/${count}\n${text.slice((op.part - 1) * 760, op.part * 760).join('')}` }
+    }
+    if (scope) {
+      if (!blocks.size) return { error: '未提取到可读文字，请扩大选区或重新选择。' }
+      const headlines = lines.length >= 3
+      for (const text of blocks) {
+        if (labels.has(clean(text)) || (headlines && text.length < 16)) continue
+        if (remaining < 12) break
+        add(text.slice(0, Math.min(240, remaining - 1)))
+      }
+      return { page: location.href, result: lines.join('\n'), targets: [], articles }
+    }
+    if (!newsList || !targets.some(t => t.kind === 'link')) {
+      for (const link of links) {
+        if (remaining < 260) break
+        addTarget(link)
+      }
+      for (const text of blocks) {
+        if (remaining < 12) break
+        if (labels.has(clean(text)) || lines.includes(clean(text))) continue
+        add(text.slice(0, Math.min(180, remaining - 1)))
+      }
     }
     window[key] = elements
-    const start = document.caretPositionFromPoint?.(innerWidth / 2, 1)
-    const section = scrollY && start?.offsetNode.parentElement?.closest('article,section,p,li,div')
-    const body = (document.body?.innerText || '').replace(/\s+/g, ' ')
-    const offset = section ? Math.max(0, body.indexOf(clean(section.innerText))) : 0
-    const limit = location.pathname === '/search' ? 1600 : 4000
-    return { page: location.href, result: `${document.title.slice(0, 160)}\n${location.origin}${location.pathname}\n${body.slice(offset, offset + limit)}`, targets }
+    return { page: location.href, result: lines.join('\n'), targets, articles }
   }
   if (op.action === 'scroll') {
     window.scrollBy({ top: op.pixels, behavior: 'instant' })

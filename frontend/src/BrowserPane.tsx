@@ -1,8 +1,17 @@
 import { useLayoutEffect, useRef, useState } from 'react'
-import { ArrowLeft, ArrowRight, ArrowRightCircle, RefreshCw, X } from 'lucide-react'
-import { layoutBrowser, navigateBrowser } from './backend'
+import { ArrowLeft, ArrowRight, ArrowRightCircle, ArrowUp, MousePointerSquareDashed, RefreshCw, X } from 'lucide-react'
+import { layoutBrowser, navigateBrowser, type RegionStatus } from './backend'
 
-export function BrowserPane({ visible, collapsed, close }: { visible: boolean; collapsed: boolean; close: () => void }) {
+type BrowserProps = {
+  visible: boolean
+  collapsed: boolean
+  close: () => void
+  region: RegionStatus | null
+  changeRegion: (action: 'start' | 'parent' | 'clear') => void
+  busy: boolean
+}
+
+export function BrowserPane({ visible, collapsed, close, region, changeRegion, busy }: BrowserProps) {
   const surface = useRef<HTMLDivElement>(null)
   const [width, setWidth] = useState<number>()
   const [address, setAddress] = useState('')
@@ -50,10 +59,19 @@ export function BrowserPane({ visible, collapsed, close }: { visible: boolean; c
       <button type="button" className="icon-button" aria-label="后退" title="后退" disabled={!ready} onClick={() => navigate({ action: 'back' })}><ArrowLeft size={16} /></button>
       <button type="button" className="icon-button" aria-label="前进" title="前进" disabled={!ready} onClick={() => navigate({ action: 'forward' })}><ArrowRight size={16} /></button>
       <button type="button" className="icon-button" aria-label="刷新网页" title="刷新" disabled={!ready} onClick={() => navigate({ action: 'reload' })}><RefreshCw size={15} /></button>
-      <input aria-label="网址" placeholder="输入网址或让助手打开" spellCheck={false} value={address} onChange={(e) => setAddress(e.target.value)} onFocus={(e) => e.target.select()} />
-      <button type="submit" className="icon-button" aria-label="前往" title="前往" disabled={!ready || !address.trim()}><ArrowRightCircle size={16} /></button>
+      <input aria-label="网址" placeholder="输入网址，按回车打开" spellCheck={false} value={address} onChange={(e) => setAddress(e.target.value)} onFocus={(e) => e.target.select()} />
+      <button type="submit" className="icon-button" aria-label="前往" title="前往" disabled={!ready || !address.trim()}><ArrowRightCircle size={15} /></button>
+      <button type="button" className="icon-button" aria-label="选取区域" title={region ? '取消选区' : '选取网页元素作为对话上下文'} aria-pressed={!!region}
+        disabled={!ready || busy} onClick={() => changeRegion(region ? 'clear' : 'start')}><MousePointerSquareDashed size={16} /></button>
       <button type="button" className="icon-button" aria-label="收起浏览器" title="收起浏览器，保留网页" onClick={close}><X size={16} /></button>
     </form>
+    {region && <div className="browser-region">
+      {region.state === 'selected' ? <>
+        <span>已选 · {region.tag}</span>
+        <button disabled={busy || !region.parent} onClick={() => changeRegion('parent')}><ArrowUp size={13} />扩大到父级</button>
+      </> : <span>点击选取网页元素 · Esc 取消</span>}
+      <button aria-label="取消选区" title="取消选区" disabled={busy} onClick={() => changeRegion('clear')}><X size={14} /></button>
+    </div>}
     {error && <div className="browser-error" role="alert">{error}<button className="text-button" onClick={() => setError('')}>关闭</button></div>}
     <div ref={surface} className="browser-surface" />
     <div role="separator" aria-orientation="vertical" aria-label="调整浏览器宽度" className="browser-divider"
