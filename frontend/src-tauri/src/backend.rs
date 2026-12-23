@@ -310,11 +310,7 @@ pub(crate) async fn run_chat(
         }
         Ok(())
     });
-    let search = serde_json::from_value(serde_json::json!({
-        "provider": "Bing", "customUrl": "", "proxy": ""
-    }))
-    .unwrap();
-    agent::run_agent(request_id, messages, options, search, channel, backend).await
+    agent::run_agent(request_id, messages, options, channel, backend, None).await
 }
 
 #[tauri::command]

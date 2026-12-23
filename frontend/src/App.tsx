@@ -8,6 +8,7 @@ import {
   Boxes,
   ChevronDown,
   Compass,
+  Globe,
   History,
   Lightbulb,
   LoaderCircle,
@@ -26,12 +27,13 @@ import {
   X,
 } from 'lucide-react'
 import { ConsolePage } from './pages/ConsolePage'
+import { BrowserPane } from './BrowserPane'
 import { ModelsPage } from './pages/ModelsPage'
 import { SettingsPage } from './pages/SettingsPage'
 import type { SettingsSection } from './pages/SettingsPage'
-import { agentChat, captureRegion, connectLocal, currentConnection, defaultEngine, desktopAvailable, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
+import { agentChat, captureRegion, connectLocal, currentConnection, defaultEngine, desktopAvailable, expandBrowser, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
 import type { ChatInput, Connection, LocalModel } from './backend'
-import { defaultSettings, loadSettings, searchOptions, SETTINGS_KEY, validateSettings } from './settings'
+import { defaultSettings, loadSettings, SETTINGS_KEY, validateSettings } from './settings'
 import type { AppSettings } from './settings'
 import { addImage, captureScreen, deleteImages, readImage } from './attachments'
 import { displayPath, samePath } from './paths'
@@ -61,7 +63,7 @@ type ChatMessage = {
   speed?: number | null
 }
 
-type AgentStep = { id: string; kind: 'command' | 'search'; details: string; status: 'pending' | 'running' | 'completed' | 'failed' | 'rejected' | 'interrupted'; result?: string; error?: string }
+type AgentStep = { id: string; kind: 'command' | 'search' | 'browser'; details: string; status: 'pending' | 'running' | 'completed' | 'failed' | 'rejected' | 'interrupted'; result?: string; error?: string }
 type Generation = { id: string; draftId: string; answerId: string }
 
 type StoredDrafts = {
@@ -96,7 +98,7 @@ function validMessage(message: unknown): message is ChatMessage {
     (!('attachments' in message) || (Array.isArray(message.attachments) && message.attachments.every(validAttachment))) &&
     (!('steps' in message) || (Array.isArray(message.steps) && message.steps.every((step: unknown) =>
       typeof step === 'object' && step !== null && 'id' in step && typeof step.id === 'string' &&
-      'kind' in step && (step.kind === 'command' || step.kind === 'search') &&
+      'kind' in step && (step.kind === 'command' || step.kind === 'search' || step.kind === 'browser') &&
       'details' in step && typeof step.details === 'string' && 'status' in step &&
       ['pending', 'running', 'completed', 'failed', 'rejected', 'interrupted'].includes(String(step.status)) &&
       (!('result' in step) || typeof step.result === 'string') && (!('error' in step) || typeof step.error === 'string'))))
@@ -162,7 +164,16 @@ function App() {
   const [storageError, setStorageError] = useState(initial.error)
   const [theme, setTheme] = useState<'light' | 'dark'>(initial.data.theme)
   const [page, setPage] = useState<Page>('chat')
-  const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
+  const [collapsed, setSidebarCollapsed] = useState(false)
+  const [browserOpen, setBrowserOpen] = useState(false)
+  const [narrow, setNarrow] = useState(window.innerWidth < 940)
+  const browserVisible = browserOpen && page === 'chat'
+  const sidebarCollapsed = collapsed || (browserVisible && narrow)
+  useEffect(() => {
+    const resize = () => setNarrow(window.innerWidth < 940)
+    window.addEventListener('resize', resize)
+    return () => window.removeEventListener('resize', resize)
+  }, [])
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('runtime')
   const [connection, setConnection] = useState<Connection | null>(null)
   const [settingsInitial] = useState(() => {
@@ -258,7 +269,7 @@ function App() {
   }, [activeId, active?.messages])
 
   function setApprovalMode(allow: boolean) {
-    if (allow && !window.confirm('允许当前会话自动运行所有 PowerShell 命令和网页搜索？命令拥有当前用户权限，无沙箱，可修改或删除文件、联网发送数据。切换会话或重启后恢复手动审批。')) return
+    if (allow && !window.confirm('允许当前会话自动运行 PowerShell 命令和浏览器操作？按回车、标准表单提交和可识别的发送、发布按钮仍需确认。其他点击和填写也可能发送数据。命令拥有当前用户权限，无沙箱，可修改或删除文件、联网发送数据。切换会话或重启后恢复手动审批。')) return
     allowedDraft.current = allow ? activeIdRef.current : null
     setAllowAll(allow)
   }
@@ -415,14 +426,14 @@ function App() {
         temperature: Number(settings.temperature), topP: Number(settings.topP), maxTokens: Number(settings.maxTokens),
       }
       const started = performance.now()
-      const outcome = await agentChat(request.id, payload, options, searchOptions(settings), (event) => {
+      const outcome = await agentChat(request.id, payload, options, browserVisible, (event) => {
         if (event.type === 'delta') updateAnswer((message) => ({ ...message, content: message.content + event.text }))
         else if (event.type === 'usage') updateAnswer((message) => ({ ...message, tokens: event.tokens, speed: event.speed }))
         else if (event.type === 'approval') {
           if (generationRef.current?.id !== request.id) return
           const step: AgentStep = { id: event.id, kind: event.kind, details: event.details, status: 'pending' }
           updateAnswer((message) => ({ ...message, steps: [...(message.steps ?? []), step] }))
-          if (allowedDraft.current === draft.id) void decideApproval(step, true)
+          if (allowedDraft.current === draft.id && event.confirm === false) void decideApproval(step, true)
         } else updateAnswer((message) => ({ ...message, steps: (message.steps ?? []).map((step) => step.id === event.id ? { ...step, status: event.approved ? event.success ? 'completed' : 'failed' : 'rejected', result: event.result } : step) }))
       })
       const elapsedMs = performance.now() - started
@@ -552,7 +563,7 @@ function App() {
       <aside className={`sidebar ${sidebarCollapsed ? 'collapsed' : ''}`} aria-label="侧边栏">
         <div className="brand">
           {!sidebarCollapsed && <><div className="brand-mark"><Sparkles size={19} strokeWidth={2} /></div><div className="brand-text"><strong>Lite 助手</strong></div></>}
-          <button className="sidebar-toggle icon-button" aria-label={sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'} title={sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'} aria-expanded={!sidebarCollapsed} aria-controls="sidebar-navigation" onClick={() => setSidebarCollapsed(!sidebarCollapsed)}>
+          <button className="sidebar-toggle icon-button" aria-label={sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'} title={sidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'} aria-expanded={!sidebarCollapsed} aria-controls="sidebar-navigation" onClick={() => { if (browserVisible && narrow) setBrowserOpen(false); setSidebarCollapsed(!sidebarCollapsed) }}>
             {sidebarCollapsed ? <PanelLeftOpen size={18} /> : <PanelLeftClose size={18} />}
           </button>
         </div>
@@ -564,9 +575,17 @@ function App() {
         <nav className="main-nav" id="sidebar-navigation" aria-label="工作空间">
           <div className="nav-group" role="group" aria-labelledby="workspace-heading">
             <div className="nav-heading" id="workspace-heading">工作空间</div>
-            <button className={`nav-item ${page === 'chat' ? 'active' : ''}`} aria-label="对话" title={sidebarCollapsed ? '对话' : undefined} aria-current={page === 'chat' ? 'page' : undefined} onClick={() => setPage('chat')}>
+            <button className={`nav-item ${page === 'chat' && !browserOpen ? 'active' : ''}`} aria-label="对话" title={sidebarCollapsed ? '对话' : undefined} aria-current={page === 'chat' && !browserOpen ? 'page' : undefined} onClick={() => { setBrowserOpen(false); setPage('chat') }}>
               <MessageCircle size={18} /><span>对话</span>
             </button>
+            {desktopAvailable && <button className={`nav-item ${browserVisible ? 'active' : ''}`} aria-label="浏览器" title={sidebarCollapsed ? '浏览器' : undefined} aria-current={browserVisible ? 'page' : undefined} onClick={() => {
+              if (browserVisible) return
+              setPage('chat')
+              setBrowserOpen(true)
+              void expandBrowser().catch((e) => setChatError(`无法调整浏览器窗口宽度：${String(e)}`))
+            }}>
+              <Globe size={18} /><span>浏览器</span>
+            </button>}
           </div>
           <div className="nav-group" role="group" aria-labelledby="management-heading">
             <div className="nav-heading" id="management-heading">管理</div>
@@ -583,7 +602,7 @@ function App() {
         </nav>
 
         {sidebarCollapsed
-          ? <button className="history-expand icon-button" aria-label="展开最近对话" title="展开最近对话" onClick={() => setSidebarCollapsed(false)}><History size={18} /></button>
+          ? <button className="history-expand icon-button" aria-label="展开最近对话" title="展开最近对话" onClick={() => { if (browserVisible && narrow) setBrowserOpen(false); setSidebarCollapsed(false) }}><History size={18} /></button>
           : <div className="history-heading"><span>最近对话</span></div>}
         <div className="history-list" hidden={sidebarCollapsed}>
           {recent.map((draft) => (
@@ -611,6 +630,7 @@ function App() {
         </div>
       </aside>
 
+      {desktopAvailable && <BrowserPane visible={browserVisible} collapsed={sidebarCollapsed} close={() => setBrowserOpen(false)} />}
       <main className="main-panel" hidden={page !== 'chat'}>
         <header className="topbar">
           <div className="topbar-content content-frame">
@@ -654,7 +674,7 @@ function App() {
                   ? <Markdown remarkPlugins={[remarkGfm]} components={{ table: ({ children, ...props }) => <div className="markdown-table"><table {...props}>{children}</table></div>, img: ({ alt }) => <span>{alt ? `[图片：${alt}]` : '[图片]'}</span> }}>{message.content}</Markdown>
                   : message.content || (message.status === 'streaming' ? '正在等待回复…' : '')}</div>
                 {!!message.steps?.length && <div className="agent-steps">{message.steps.map((step) => <section className="agent-step" key={step.id}>
-                  <strong>{step.kind === 'command' ? '命令执行' : '网页搜索'} · {({ pending: '等待审批', running: '执行中', completed: '已完成', failed: '执行失败', rejected: '已拒绝', interrupted: '已中断' } as const)[step.status]}</strong>
+                  <strong>{({ command: '命令执行', search: '网页搜索', browser: '浏览器' })[step.kind]} · {({ pending: '等待审批', running: '执行中', completed: '已完成', failed: '执行失败', rejected: '已拒绝', interrupted: '已中断' } as const)[step.status]}</strong>
                   <pre>{step.details}</pre>
                   {step.result && <details><summary>查看工具结果</summary><pre>{step.result}</pre></details>}
                   {step.error && <p className="message-error" role="alert">{step.error}</p>}
@@ -726,7 +746,7 @@ function App() {
                     </div>
                   </details>
                   <span className="composer-divider" aria-hidden="true" />
-                  <button className={`composer-tool approval-toggle ${allowAll ? 'active' : ''}`} disabled={!!generation && !allowAll} aria-pressed={allowAll} title={allowAll ? '仅当前会话全部允许，点击恢复手动审批' : '命令和搜索逐次审批，点击切换为全部允许'} onClick={() => setApprovalMode(!allowAll)}><ShieldCheck size={16} /><span>{allowAll ? '全部允许' : '手动审批'}</span></button>
+                  <button className={`composer-tool approval-toggle ${allowAll ? 'active' : ''}`} disabled={!!generation && !allowAll} aria-pressed={allowAll} title={allowAll ? '回车、表单提交和可识别的发送、发布仍需确认，点击恢复手动审批' : '工具逐次审批，点击切换为全部允许'} onClick={() => setApprovalMode(!allowAll)}><ShieldCheck size={16} /><span>{allowAll ? '全部允许' : '手动审批'}</span></button>
                   <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void attach(files) }} />
                   <button className="composer-tool" disabled={addingImage} aria-label="添加图片" title="添加图片" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
                   <button className="composer-tool" disabled={addingImage} aria-label="截图" title={desktopAvailable ? '拖框截图（Esc 取消，结果复制到剪贴板）' : '选择屏幕或窗口并截图'} onClick={() => void attach('screenshot')}><Scan size={16} /></button>

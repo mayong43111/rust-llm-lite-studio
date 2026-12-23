@@ -1,13 +1,15 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { RotateCcw, Settings2 } from 'lucide-react'
 import { PageTabs } from './PageTabs'
-import { desktopAvailable, testModelRoutes } from '../backend'
-import type { Connection } from '../backend'
+import { browserProxy, desktopAvailable, saveBrowserProxy, testModelRoutes } from '../backend'
+import type { BrowserProxy, Connection } from '../backend'
 import { defaultSettings, networkOptions, validateSettings } from '../settings'
 import type { AppSettings } from '../settings'
 import { displayPath } from '../paths'
 
 export type SettingsSection = 'runtime' | 'inference' | 'network' | 'appearance'
+const defaultBrowserProxy: BrowserProxy = { mode: 'off', address: '', domains: '' }
+const proxyModes = { off: '关闭代理', all: '全部代理', auto: '自动切换' } as const
 const sections: { id: SettingsSection; label: string }[] = [
   { id: 'runtime', label: '运行信息' },
   { id: 'inference', label: '推理与引擎' },
@@ -27,6 +29,38 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
   const [notice, setNotice] = useState('')
   const [routeResult, setRouteResult] = useState('')
   const [testingRoutes, setTestingRoutes] = useState(false)
+  const [savedProxy, setSavedProxy] = useState<BrowserProxy>(defaultBrowserProxy)
+  const [proxy, setProxy] = useState<BrowserProxy>(defaultBrowserProxy)
+  const [proxyError, setProxyError] = useState('')
+  const [saving, setSaving] = useState(false)
+  useEffect(() => {
+    if (!desktopAvailable) return
+    void browserProxy().then((config) => {
+      setSavedProxy(config)
+      setProxy(config)
+    }).catch((error) => setProxyError(String(error)))
+  }, [])
+  function editProxy(change: Partial<BrowserProxy>) {
+    setProxy((current) => ({ ...current, ...change }))
+    setNotice('')
+  }
+  async function save() {
+    const error = validateSettings(fields)
+    if (error) { setNotice(error); return }
+    const changed = proxy.mode !== savedProxy.mode || proxy.address !== savedProxy.address || proxy.domains !== savedProxy.domains
+    setSaving(true)
+    try {
+      if (desktopAvailable && (changed || proxyError && section === 'network')) {
+        if (busy) { setNotice('请先结束当前任务再更改浏览器代理。'); return }
+        await saveBrowserProxy(proxy)
+        setSavedProxy(proxy)
+        setProxyError('')
+      }
+      setNotice(onSave(fields) ? '设置已保存' : '无法保存常规设置，请检查本地存储。')
+    } catch (failure) {
+      setNotice(`浏览器代理保存失败：${String(failure)}`)
+    } finally { setSaving(false) }
+  }
   if (settings !== loadedSettings) {
     setLoadedSettings(settings)
     setFields(settings)
@@ -74,18 +108,20 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
                   </section>
                 </>}
                 {section === 'network' && <>
-                  <div className="settings-note">本地问答无需联网；网页搜索获准后会联网。</div>
+                  <div className="settings-note">本地问答无需联网。浏览网页请切换到左侧「浏览器」模式。</div>
+                  {desktopAvailable && <section className="settings-group">
+                    <div className="section-heading"><div><h2>浏览器代理</h2><p>仅用于内置浏览器。修改后保存将关闭当前网页，重新展开时生效。</p></div></div>
+                    <div className="surface-card">
+                      {proxyError && <div className="settings-note" role="alert">{proxyError}</div>}
+                      <div className="option-grid">{(['off', 'all', 'auto'] as const).map((mode) => <button key={mode} disabled={saving} className={proxy.mode === mode ? 'selected' : ''} aria-pressed={proxy.mode === mode} onClick={() => editProxy({ mode })}>{proxyModes[mode]}</button>)}</div>
+                      {proxy.mode !== 'off' && <label className="field-label">HTTP 代理地址<input value={proxy.address} disabled={saving} onChange={(event) => editProxy({ address: event.target.value })} placeholder="http://localhost:8080" /></label>}
+                      {proxy.mode === 'auto' && <label className="field-label">代理域名（含子域名，多个用逗号分隔，其余直连）<input value={proxy.domains} disabled={saving} onChange={(event) => editProxy({ domains: event.target.value })} placeholder="google.com, gstatic.com, googleapis.com" /></label>}
+                    </div>
+                  </section>}
                   <section className="settings-group"><div className="section-heading"><div><h2>网络代理</h2><p>用于模型搜索和下载，留空直连。</p></div></div>
                     <div className="surface-card">
                       <div className="network-proxy-fields"><label className="field-label">模型代理<input value={fields.modelProxy} onChange={(event) => set('modelProxy', event.target.value)} placeholder="留空直连" /></label></div>
                       <div className="field-label">模型代理策略<div className="option-grid">{(['全部直连', '仅元数据', '全部使用代理', '自动尝试'] as const).map((item) => <button key={item} className={fields.proxyMode === item ? 'selected' : ''} aria-pressed={fields.proxyMode === item} onClick={() => set('proxyMode', item)}>{item}</button>)}</div></div>
-                    </div>
-                  </section>
-                  <section className="settings-group"><div className="section-heading"><div><h2>Agent 网页搜索</h2><p>搜索词会发送至选定服务。「全部允许」时不再逐次询问。</p></div></div>
-                    <div className="surface-card">
-                      <div className="field-label">搜索服务<div className="option-grid">{(['Bing', 'DuckDuckGo', 'SearXNG'] as const).map((item) => <button key={item} className={fields.searchProvider === item ? 'selected' : ''} aria-pressed={fields.searchProvider === item} onClick={() => set('searchProvider', item)}>{item === 'Bing' ? 'Bing 中国' : item}</button>)}</div></div>
-                      {fields.searchProvider === 'SearXNG' && <label className="field-label">SearXNG 搜索地址<input value={fields.customSearchUrl} onChange={(event) => set('customSearchUrl', event.target.value)} placeholder="https://search.example.org/search" /></label>}
-                      <label className="field-label">网页搜索代理<input value={fields.searchProxy} onChange={(event) => set('searchProxy', event.target.value)} placeholder="留空直连" /></label>
                     </div>
                   </section>
                   <section className="settings-group"><div className="section-heading"><div><h2>Hugging Face 镜像</h2><p>选择模型仓库的访问线路。</p></div></div>
@@ -111,7 +147,7 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
             {notice && <span className="settings-footnote" role="status">{notice}</span>}
             {section === 'appearance'
               ? <span className="settings-footnote">外观设置立即生效</span>
-              : <><button className="text-button" onClick={() => { setFields(defaultSettings); setNotice('') }}><RotateCcw size={14} />恢复默认</button><button className="text-button" onClick={() => { setFields(settings); setNotice('') }}>撤销修改</button><span /><button className="secondary-button" disabled={busy || !settings.modelPath || !settings.enginePath} onClick={onRestart}>重启模型</button><button className="primary-button" onClick={() => { const error = validateSettings(fields); if (error) setNotice(error); else if (onSave(fields)) setNotice('设置已保存'); else setNotice('无法保存设置，请检查本地存储。') }}>保存设置</button></>}
+              : <><button className="text-button" disabled={saving} onClick={() => { setFields(defaultSettings); setProxy(defaultBrowserProxy); setNotice('') }}><RotateCcw size={14} />恢复默认</button><button className="text-button" disabled={saving} onClick={() => { setFields(settings); setProxy(savedProxy); setNotice('') }}>撤销修改</button><span /><button className="secondary-button" disabled={busy || !settings.modelPath || !settings.enginePath} onClick={onRestart}>重启模型</button><button className="primary-button" disabled={saving} onClick={() => void save()}>保存设置</button></>}
           </div>
         </div>
       </div>

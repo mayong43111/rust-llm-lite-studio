@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod backend;
+mod browser;
 mod catalog;
 #[allow(dead_code)]
 mod hub;
@@ -72,6 +73,11 @@ fn main() {
         .manage(catalog::Downloads::default())
         .invoke_handler(tauri::generate_handler![
             screenshot::capture_region,
+            browser::browser_layout,
+            browser::browser_navigate,
+            browser::browser_expand,
+            browser::proxy::browser_proxy,
+            browser::proxy::save_browser_proxy,
             backend::connect_local,
             backend::current_connection,
             backend::stop_chat,

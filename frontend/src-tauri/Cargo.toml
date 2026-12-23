@@ -16,13 +16,14 @@ futures-util = "0.3"
 jiff = "1.1"
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "native-tls", "stream"] }
 rfd = { version = "0.15", default-features = false }
-scraper = "0.24"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 url = { version = "2", features = ["serde"] }
+webview2-com = "0.39"
 winapi = { version = "0.3", features = ["fileapi", "handleapi", "jobapi2", "minwinbase", "namedpipeapi", "processthreadsapi", "synchapi", "sysinfoapi", "winbase", "winnt"] }
+wry = { version = "0.58", default-features = false, features = ["os-webview"] }
 zip = { version = "4", default-features = false, features = ["deflate"] }
 windows = { version = "0.62", features = ["System", "Win32_System_DataExchange", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_WindowsAndMessaging"] }

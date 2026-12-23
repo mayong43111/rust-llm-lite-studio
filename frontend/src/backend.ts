@@ -15,7 +15,7 @@ export type RemovalPreview = { description: string; hideOnly: boolean }
 export type AgentEvent =
   | { type: 'delta'; text: string }
   | { type: 'usage'; tokens: number | null; speed: number | null }
-  | { type: 'approval'; id: string; kind: 'command' | 'search'; details: string }
+  | { type: 'approval'; id: string; kind: 'command' | 'browser'; details: string; confirm: boolean }
   | { type: 'toolResult'; id: string; result: string; approved: boolean; success: boolean }
 
 export function projectorForModel(model: LocalModel, settings: { modelPath: string; projectorPath: string }): string {
@@ -34,10 +34,25 @@ export function connectLocal(port: number): Promise<Connection> {
 }
 export const currentConnection = (): Promise<Connection | null> => invoke('current_connection')
 
-export function agentChat(requestId: string, messages: ChatInput[], options: InferenceOptions, search: { provider: string; customUrl: string; proxy: string }, onEvent: (event: AgentEvent) => void): Promise<'completed' | 'cancelled'> {
+export function agentChat(requestId: string, messages: ChatInput[], options: InferenceOptions, browserOpen: boolean, onEvent: (event: AgentEvent) => void): Promise<'completed' | 'cancelled'> {
   const channel = new Channel<AgentEvent>()
   channel.onmessage = onEvent
-  return invoke('agent_chat', { requestId, messages, options, search, onEvent: channel })
+  return invoke('agent_chat', { requestId, messages, options, browserOpen, onEvent: channel })
+}
+
+export const expandBrowser = () => invoke<void>('browser_expand')
+export type BrowserProxy = { mode: 'off' | 'all' | 'auto'; address: string; domains: string }
+export const browserProxy = () => invoke<BrowserProxy>('browser_proxy')
+export const saveBrowserProxy = (config: BrowserProxy) => invoke<void>('save_browser_proxy', { config })
+export const navigateBrowser = (op: { action: 'open'; url: string } | { action: 'back' | 'forward' | 'reload' }) =>
+  invoke<void>('browser_navigate', { op })
+
+export function layoutBrowser(rect: DOMRect | null, onAddress: (url: string) => void) {
+  const status = new Channel<string>()
+  status.onmessage = onAddress
+  const px = (v: number) => Math.round(v * window.devicePixelRatio)
+  const bounds = rect && { x: px(rect.x), y: px(rect.y), width: px(rect.width), height: px(rect.height) }
+  return invoke<void>('browser_layout', { bounds, status })
 }
 
 export const resolveAgentApproval = (requestId: string, approvalId: string, approved: boolean): Promise<void> =>
