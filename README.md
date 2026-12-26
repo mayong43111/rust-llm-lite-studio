@@ -13,11 +13,37 @@
 
 侧边栏可折叠为图标栏；点击历史图标可展开最近对话。对话页右上角的「清空会话」只清除当前会话的消息、草稿和附件，不影响其他会话。生成回复或等待审批时，请先停止生成。
 
+### Windows 离线绿色包
+
+选择文件名带 `-offline.zip` 的压缩包，完整解压到可写的短路径（例如 `D:\Lite`），不要单独移动 EXE。运行 `check.cmd` 查看 WebView2、显卡驱动和 llama.cpp 设备，再打开 `qwen-lite.exe`。需要 Windows 自带的 PowerShell 和 [WebView2 Runtime](https://developer.microsoft.com/microsoft-edge/webview2/)。缺少 WebView2 时请先安装；显卡驱动由设备厂商提供。无需另装 Python、Node.js、Rust 或 CUDA Toolkit。
+
+| 包 | 内置 llama.cpp 后端 | 内置 Strata |
+| --- | --- | --- |
+| x64 | CPU、Vulkan（需支持 Vulkan 的驱动） | Qwen4 q4-lite CUDA 13，需兼容的 NVIDIA GPU 和驱动（引擎标注最低 580.65） |
+| ARM64 | CPU、Adreno OpenCL（需兼容的高通驱动） | 无；请用 GGUF，不支持用 llama.cpp 加载 `.strata` |
+
+包中不含模型权重。将 GGUF 或 Strata 模型放入程序旁的 `models` 目录后刷新，也可联网下载。未指定目录时下载到该目录。在设置中切换后端会选择对应的内置引擎；显式指定的外部引擎优先。没有兼容 GPU 时请选择 CPU 和 GGUF。离线包仍将聊天记录和设置保存在当前 Windows 用户目录，移动后请重新选择失效的自定义路径。
+
+x64 包内置独立的 Strata Control、引擎和分词器，按解压位置生成临时 4096/8192 预设，不需要复制原机器的启动配置。主权重与 `Qwen4-35B-A3B-PLE-Q4.gguf` 或 `Qwen4-35B-A3B-PLE-Q8_0.gguf` 放在同一目录。视觉文件另行准备并在模型卡片中指定。不要把旧版本的运行库混入新包。
+
+构建离线包：准备好与普通发布相同的工具链、前端依赖和对应架构的 VC++ CRT。在各架构的构建机上执行：
+
+```powershell
+.\package.ps1 -Offline -Architecture x64 -StrataSource D:\StrataSource
+.\package.ps1 -Offline -Architecture arm64
+```
+
+`StrataSource` 应包含原始 `strata-control.zip`（Windows x86_64 0.1.75.2）、`strata-q4-lite-0.1.75.1-windows-x86_64-cuda-cuda13.tar.gz` 和 `packs\qwen4-35b-a3b-compact\tokenizer`。只打包校验通过的原始归档及指定分词器文件，不复制用户配置。打包脚本在副本中修正 Control 对 q4s `images=1` 的识别。首次打包下载 llama.cpp 和许可文本并校验 SHA-256；可预填 `target\offline-cache`。输出在 `target\packages`。分发前请核对随附的第三方许可及 NVIDIA、Microsoft 再分发条款。
+
 ### Strata
 
-支持本机 Strata q4-lite 的 Qwen4-35B-A3B Compact、Balanced、Ultra 权重，以及 Compact-abliterated 权重。先安装可信的 Strata 运行环境和分词器，准备 `%LOCALAPPDATA%\Strata\launch` 下的 `compact-4k.json` 或 `compact-8k.json`，在「设置 → 推理与引擎」选择对应的 4096 或 8192 上下文预设。应用使用预设的副本启动所选模型，不修改原配置。不同版本的内存、显存要求不同。
+本地模型按 `.strata` 扩展名列出，不限制文件名或版本。请自行选择主模型，MTP、Vision 等辅助文件也可能出现在列表中。能否运行取决于本机引擎和预设，启动失败时可查看「运行控制台」。
 
-在「发现模型」中搜索 `Qwen4` 或输入 `strata-engine/Qwen4-35B-A3B-Strata`；Compact-abliterated 可输入 `SC117/Qwen4-35B-A3B-abliterated-Strata`。下载包含主权重和同目录 PLE 组件（优先 Q4，其次 Q8_0），不含运行环境和分词器。MTP、Vision、PLE 和未适配的 v3 文件不会当成独立主模型。也可添加本地 `.strata` 文件，配套 PLE 请放在同目录或使用原预设指定的组件。点击「使用」由应用离线启动，无需手动填写端口；停止、切换模型或退出时一并结束子进程。
+先安装可信的 Strata q4-lite 运行环境和分词器，准备 `%LOCALAPPDATA%\Strata\launch` 下的 `compact-4k.json` 或 `compact-8k.json`，在「设置 → 推理与引擎」选择对应的 4096 或 8192 上下文预设。应用使用预设的副本启动所选模型，不修改原配置。不同版本的内存、显存要求不同。
+
+在「发现模型」中搜索 `Qwen4` 或输入 `strata-engine/Qwen4-35B-A3B-Strata`；Compact-abliterated 可输入 `SC117/Qwen4-35B-A3B-abliterated-Strata`。下载包含所选文件和同目录 PLE 组件（优先 Q4，其次 Q8_0），不含运行环境和分词器。也可添加本地 `.strata` 文件，配套 PLE 请放在同目录或使用原预设指定的组件。点击「使用」由应用离线启动，无需手动填写端口；停止、切换模型或退出时一并结束子进程。
+
+使用图片时，在主模型卡片的「视觉组件配置」中选择配套的 Vision `.strata` 文件，保存后重新加载主模型。留空则沿用本机预设。图片能力以 Strata 服务实际报告为准；不要把 Vision 文件作为主模型启动。
 
 ### llama-server
 

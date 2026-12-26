@@ -192,7 +192,9 @@
 .send-button:not(:disabled):hover { background: var(--accent-soft); }
 .send-button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .send-button:disabled { opacity: .5; }
-.storage-error { margin-bottom: 10px; color: #bb5c52; font-size: 12px; overflow-wrap: anywhere; }
+.storage-error, .dismissible-alert { margin-bottom: 10px; color: #bb5c52; font-size: 12px; overflow-wrap: anywhere; }
+.dismissible-alert { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+.dismissible-alert .icon-button { flex: none; width: 22px; height: 22px; color: inherit; }
 .runtime-loading { display: flex; align-items: center; gap: 7px; min-width: 0; margin-bottom: 8px; color: var(--accent); font-size: 12px; }
 .runtime-loading span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .loading-icon { flex-shrink: 0; animation: spin 1s linear infinite; }

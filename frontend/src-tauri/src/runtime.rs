@@ -95,17 +95,12 @@ fn validate_file(path: &str, extension: &str) -> Result<PathBuf, String> {
     {
         return Err(format!("请选择有效的 {extension} 文件。"));
     }
-    if matches!(extension, "gguf" | "strata") {
-        let expected: &[u8] = if extension == "gguf" {
-            b"GGUF"
-        } else {
-            b"STRATA\0"
-        };
-        let mut magic = vec![0; expected.len()];
+    if extension == "gguf" {
+        let mut magic = [0; 4];
         File::open(&path)
             .and_then(|mut file| file.read_exact(&mut magic))
             .map_err(|error| format!("无法读取模型文件：{error}"))?;
-        if magic != expected {
+        if &magic != b"GGUF" {
             return Err(format!("模型文件不是有效的 {extension}。"));
         }
     }
@@ -163,7 +158,19 @@ fn stop_owned(runtime: &Runtime) -> Result<(), String> {
 }
 
 #[tauri::command]
-pub fn default_engine() -> Result<String, String> {
+pub fn default_engine(backend: &str, current: &str) -> Result<String, String> {
+    if let Some(root) = crate::settings::portable_root().map_err(|e| e.to_string())? {
+        let dir = root.join(r"runtime\llama");
+        let path = std::path::Path::new(current);
+        if path.is_file() && !path.starts_with(&dir) {
+            return Ok(current.to_owned());
+        }
+        let engine = bundled_llama(&dir, backend)?;
+        return Ok(engine.to_string_lossy().into_owned());
+    }
+    if !current.is_empty() {
+        return Ok(current.to_owned());
+    }
     let local = std::env::var_os("LOCALAPPDATA").ok_or("无法确定本地应用目录。")?;
     let local = PathBuf::from(local);
     let bases = [
@@ -185,6 +192,19 @@ pub fn default_engine() -> Result<String, String> {
         .find(|path| path.is_file())
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default())
+}
+
+fn bundled_llama(dir: &std::path::Path, backend: &str) -> Result<PathBuf, String> {
+    if !matches!(backend, "CPU" | "OpenCL" | "Vulkan") {
+        return Err("未知推理后端。".into());
+    }
+    let engine = dir.join(backend).join("llama-server.exe");
+    if !engine.is_file() {
+        return Err(format!(
+            "离线包未提供 {backend} 引擎，请切换到 CPU 或选择自定义引擎。"
+        ));
+    }
+    Ok(engine)
 }
 
 #[tauri::command]
@@ -242,8 +262,8 @@ pub fn register_model(path: String, restore: bool, engine: Engine) -> Result<boo
         Engine::Llama => model_file(&path)?,
         Engine::Strata => {
             let path = validate_file(&path, "strata")?;
-            if !engine.accepts(&path) || path.with_added_extension("aria2").exists() {
-                return Err("请选择完整的 Qwen4 Compact、Balanced 或 Ultra 主模型。".into());
+            if path.with_added_extension("aria2").exists() {
+                return Err("Strata 模型尚未下载完成。".into());
             }
             path
         }
@@ -276,9 +296,16 @@ fn set_projector_in(library: &mut crate::hub::Library, path: PathBuf, projector:
 
 #[tauri::command]
 pub fn set_model_projector(path: String, projector: String) -> Result<(), String> {
-    let path = model_file(&path)?;
+    let strata = Engine::Strata.accepts(std::path::Path::new(&path));
+    let path = if strata {
+        validate_file(&path, "strata")?
+    } else {
+        model_file(&path)?
+    };
     let projector = if projector.trim().is_empty() {
         None
+    } else if strata {
+        Some(strata::vision_file(&projector, &path)?)
     } else {
         Some(validate_file(&projector, "gguf")?)
     };
@@ -296,6 +323,9 @@ pub fn set_model_projector(path: String, projector: String) -> Result<(), String
 #[tauri::command]
 pub fn list_models(directory: String, engine: Engine) -> Result<Vec<LocalModel>, String> {
     let mut roots = Vec::new();
+    if let Some(root) = crate::settings::portable_root().map_err(|e| e.to_string())? {
+        roots.push(root.join("models"));
+    }
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let local = PathBuf::from(local);
         if engine == Engine::Llama {
@@ -378,7 +408,7 @@ pub fn list_models(directory: String, engine: Engine) -> Result<Vec<LocalModel>,
             Err(error) => return Err(format!("读取模型路径失败：{error}")),
         }
     }
-    if engine == Engine::Strata {
+    if engine == Engine::Strata && strata::bundled_dir()?.is_none() {
         for preset in strata::presets()? {
             if preset.model.is_file()
                 && engine.accepts(&preset.model)
@@ -466,7 +496,7 @@ async fn start_managed(
     let (model, launch) = match options.engine {
         Engine::Strata => {
             let model = validate_file(&options.model_path, "strata")?;
-            let preset = strata::Preset::select(&model, options.context)?;
+            let preset = strata::Preset::select(&model, options.context, &options.projector_path)?;
             (model, Launch::Strata(preset))
         }
         Engine::Llama => {
@@ -517,7 +547,14 @@ fn llama_command(
     model: &std::path::Path,
     port: u16,
 ) -> Result<Command, String> {
-    let engine = validate_file(&options.engine_path, "exe")?;
+    let mut engine_path = PathBuf::from(&options.engine_path);
+    if let Some(root) = crate::settings::portable_root().map_err(|e| e.to_string())? {
+        let dir = root.join(r"runtime\llama");
+        if engine_path.starts_with(&dir) || options.engine_path.is_empty() {
+            engine_path = bundled_llama(&dir, &options.backend)?;
+        }
+    }
+    let engine = validate_file(&engine_path.to_string_lossy(), "exe")?;
     if !engine
         .file_name()
         .is_some_and(|name| name.eq_ignore_ascii_case("llama-server.exe"))
@@ -625,6 +662,20 @@ async fn wait_for_model(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bundled_engine_requires_the_selected_backend() {
+        let dir = tempfile::tempdir().unwrap();
+        let cpu = dir.path().join("CPU");
+        fs::create_dir(&cpu).unwrap();
+        fs::write(cpu.join("llama-server.exe"), []).unwrap();
+        assert_eq!(
+            bundled_llama(dir.path(), "CPU").unwrap(),
+            cpu.join("llama-server.exe")
+        );
+        assert!(bundled_llama(dir.path(), "Vulkan").is_err());
+        assert!(bundled_llama(dir.path(), r".\CPU").is_err());
+    }
 
     #[test]
     fn log_is_bounded_and_keeps_latest_bytes() {

@@ -34,6 +34,7 @@ import { knowledgeChat, type Evidence, type Library } from './backend'
 import { BrowserPane } from './BrowserPane'
 import { browserRegion, navigateBrowser, type ListContext, type RegionStatus } from './backend'
 import { ModelsPage } from './pages/ModelsPage'
+import { DismissibleAlert } from './DismissibleAlert'
 import { SettingsPage } from './pages/SettingsPage'
 import type { SettingsSection } from './pages/SettingsPage'
 import { agentChat, captureRegion, confirmChatAction, connectLocal, currentConnection, defaultEngine, desktopAvailable, expandBrowser, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
@@ -239,10 +240,12 @@ function App() {
 
   useEffect(() => {
     if (!desktopAvailable || settings.engine !== 'llama-server') return
-    void defaultEngine().then((path) => {
-      if (path) setSettings((current) => current.engine !== 'llama-server' || current.enginePath ? current : { ...current, enginePath: path })
-    }).catch((error: unknown) => setModelsError(String(error)))
-  }, [settings.engine])
+    let active = true
+    void defaultEngine(settings.backend, settings.enginePath).then((path) => {
+      if (active && path && path !== settings.enginePath) setSettings((current) => ({ ...current, enginePath: path }))
+    }).catch((error: unknown) => { if (active) setModelsError(String(error)) })
+    return () => { active = false }
+  }, [settings.engine, settings.backend, settings.enginePath])
 
   useEffect(() => {
     if (!desktopAvailable) return
@@ -386,6 +389,9 @@ function App() {
       setConnection(current)
       setActiveSettings(next)
       saveSettings(next)
+      if (next.engine === 'Strata' && next.projectorPath && !current.vision) {
+        setConnectionError('模型已连接，但 Strata 未启用图片支持。请检查视觉组件和运行控制台。')
+      }
     } catch (error) {
       try {
         const current = await currentConnection()
@@ -846,10 +852,10 @@ function App() {
           </div>}
 
           <div className="composer-wrap content-frame">
-            {storageError && <div className="storage-error" role="alert">{storageError}</div>}
-            {settingsError && <div className="storage-error" role="alert">{settingsError}</div>}
-            {chatError && <div className="storage-error" role="alert">{chatError}</div>}
-            {connectionError && <div className="storage-error" role="alert">{connectionError}</div>}
+            <DismissibleAlert message={storageError} onDismiss={() => setStorageError('')} />
+            <DismissibleAlert message={settingsError} onDismiss={() => setSettingsError('')} />
+            <DismissibleAlert message={chatError} onDismiss={() => setChatError('')} />
+            <DismissibleAlert message={connectionError} onDismiss={() => setConnectionError('')} />
             {loadingModelPath && <div className="runtime-loading" role="status"><LoaderCircle className="loading-icon" size={15} /><span title={loadingModelPath}>正在加载模型：{loadingModelName}，请稍候…</span></div>}
             {generation && generation.draftId !== activeId && <div className="generation-notice">其他对话正在生成回复</div>}
             {generation?.draftId === activeId && progress && <div className="generation-notice" role="status">{progress}</div>}
@@ -936,7 +942,14 @@ function App() {
         setReportUrl(url)
         void expandBrowser().catch((error) => setChatError(String(error)))
       }} />}
-      <ModelsPage key={settings.engine} hidden={page !== 'models'} onEngine={openEngineSettings} onInstalling={setInstallingEngine} onNetwork={() => { setSettingsSection('network'); setPage('settings') }} connection={connection} port={port} onPort={setPort} onConnect={() => void connect()} connecting={connecting} loadingModelPath={loadingModelPath} blocked={!!generation || taskBusy} connectionError={connectionError || settingsError} desktop={desktopAvailable} settings={settings} models={models} modelsError={modelsError} onSaveSettings={saveSettings} onRefresh={refreshModels} onStart={(next) => void start(next.modelPath, next)} onStop={() => void stopRuntime()} />
+      <ModelsPage key={settings.engine} hidden={page !== 'models'} onEngine={openEngineSettings} onInstalling={setInstallingEngine} onNetwork={() => { setSettingsSection('network'); setPage('settings') }} connection={connection} port={port} onPort={setPort} onConnect={() => void connect()} connecting={connecting} loadingModelPath={loadingModelPath} blocked={!!generation || taskBusy}
+        connectionError={connectionError || settingsError || modelsError}
+        onDismissError={() => {
+          if (connectionError) setConnectionError('')
+          else if (settingsError) setSettingsError('')
+          else setModelsError('')
+        }}
+        desktop={desktopAvailable} settings={settings} models={models} onSaveSettings={saveSettings} onRefresh={refreshModels} onStart={(next) => void start(next.modelPath, next)} onStop={() => void stopRuntime()} />
       <ConsolePage key={`console-${settings.engine}`} hidden={page !== 'console'} connected={!!connection} engine={settings.engine} />
       <SettingsPage hidden={page !== 'settings'} section={settingsSection} onSection={setSettingsSection} theme={theme} onTheme={changeTheme} connection={connection} settings={settings} activeSettings={activeSettings} onSave={saveSettings} busy={connecting || !!generation || taskBusy || installingEngine} onRestart={() => { if (window.confirm('重启由本应用管理的模型？')) void start() }} />
     </div>

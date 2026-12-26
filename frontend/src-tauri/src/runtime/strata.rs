@@ -1,5 +1,5 @@
 use super::{JobProcess, validate_file};
-use crate::engine::{Engine, PLE_Q4, PLE_Q8};
+use crate::engine::{PLE_Q4, PLE_Q8};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -22,6 +22,14 @@ pub(super) struct Preset {
     pub model: PathBuf,
     pub ple: PathBuf,
     pub context: u32,
+    bundled: bool,
+}
+
+pub(super) fn bundled_dir() -> Result<Option<PathBuf>, String> {
+    Ok(crate::settings::portable_root()
+        .map_err(|e| e.to_string())?
+        .map(|root| root.join(r"runtime\strata"))
+        .filter(|dir| dir.is_dir()))
 }
 
 fn read_preset(config: PathBuf, context: u32) -> Result<Option<Preset>, String> {
@@ -65,6 +73,7 @@ fn read_preset(config: PathBuf, context: u32) -> Result<Option<Preset>, String> 
         model,
         ple,
         context,
+        bundled: false,
     }))
 }
 
@@ -80,12 +89,54 @@ pub(super) fn presets() -> Result<Vec<Preset>, String> {
     Ok(presets)
 }
 
+pub(super) fn vision_file(path: &str, model: &Path) -> Result<PathBuf, String> {
+    let file = validate_file(path, "strata")?;
+    if crate::hub::removal::same(&file, model) {
+        return Err("视觉组件不能与主模型是同一文件。".into());
+    }
+    if file.with_added_extension("aria2").exists() {
+        return Err("Strata 视觉组件尚未下载完成。".into());
+    }
+    Ok(file)
+}
+
 impl Preset {
-    fn bind(mut self, model: &Path) -> Result<Self, String> {
-        if !Engine::Strata.accepts(model) || model.with_added_extension("aria2").exists() {
-            return Err("不支持此 Strata 模型版本或下载尚未完成。".into());
+    fn portable(directory: PathBuf, context: u32) -> Result<Self, String> {
+        if !matches!(context, 4096 | 8192) {
+            return Err("Strata 离线预设仅支持 4096 或 8192 上下文。".into());
         }
-        if !self.model.canonicalize().is_ok_and(|p| p == model) {
+        for file in [
+            "portable.py",
+            r"tokenizer\tokenizer.json",
+            r"components\shapes\q4_lite\engine\cuda13\strata-q4-lite.exe",
+        ] {
+            if !directory.join(file).is_file() {
+                return Err(format!("离线包缺少 {file}，请完整解压。"));
+            }
+        }
+        let config = json!({
+            "exe": "component:strata-q4-lite/strata-q4-lite",
+            "cwd": directory, "tokenizer": directory.join("tokenizer"),
+            "arch": "qwen4exp_q4_lite", "model_name": "qwen4-35b-a3b-compact",
+            "drafting": "off", "thinking": "off", "effort": "off",
+            "gpu": 0, "gpus_asked": true, "env": {"STRATA_Q4_NO_CHUNK": "1"},
+            "args": ["--model", "", "--ple-gguf", "", "--max-ctx", context.to_string(), "--kv", "int8"]
+        });
+        Ok(Self {
+            config,
+            directory,
+            model: PathBuf::new(),
+            ple: PathBuf::new(),
+            context,
+            bundled: true,
+        })
+    }
+
+    fn bind(mut self, model: &Path, vision: &str) -> Result<Self, String> {
+        if model.with_added_extension("aria2").exists() {
+            return Err("Strata 模型尚未下载完成。".into());
+        }
+        if self.bundled || !self.model.canonicalize().is_ok_and(|p| p == model) {
             self.ple = [PLE_Q4, PLE_Q8]
                 .into_iter()
                 .map(|name| model.with_file_name(name))
@@ -109,23 +160,47 @@ impl Preset {
             let value = args.get_mut(index + 1).ok_or("Strata 权重参数缺少路径。")?;
             *value = json!(path);
         }
+        if !vision.trim().is_empty() {
+            let file = vision_file(vision, model)?;
+            if let Some(index) = args.iter().position(|arg| arg == "--vision") {
+                let value = args
+                    .get_mut(index + 1)
+                    .filter(|arg| arg.as_str().is_some_and(|s| !s.starts_with("--")))
+                    .ok_or("Strata 预设的 --vision 缺少文件路径。")?;
+                *value = json!(file);
+            } else {
+                args.extend([json!("--vision"), json!(file)]);
+            }
+        }
+        let has_vision = args.iter().any(|arg| arg == "--vision");
+        if !vision.trim().is_empty() {
+            self.config["ui_vision_enabled"] = json!(true);
+        }
         self.config["args_derived"] = self.config["args"].clone();
-        self.config["model_name"] = json!(
-            model
-                .file_stem()
-                .ok_or("模型名称无效。")?
-                .to_string_lossy()
-                .to_ascii_lowercase()
-        );
+        // Strata Control uses the preset's model_name to route --vision for renamed weights.
+        if !self.bundled && (!has_vision || !self.config["model_name"].is_string()) {
+            self.config["model_name"] = json!(
+                model
+                    .file_stem()
+                    .ok_or("模型名称无效。")?
+                    .to_string_lossy()
+                    .to_ascii_lowercase()
+            );
+        }
         Ok(self)
     }
 
-    pub fn select(model: &Path, context: u32) -> Result<Self, String> {
-        let preset = presets()?
-            .into_iter()
-            .find(|p| p.context == context)
-            .ok_or("未找到 Strata 运行环境预设，请检查本机 compact-4k.json 或 compact-8k.json。")?
-            .bind(model)?;
+    pub fn select(model: &Path, context: u32, vision: &str) -> Result<Self, String> {
+        let preset = match bundled_dir()? {
+            Some(dir) => Self::portable(dir, context)?,
+            None => presets()?
+                .into_iter()
+                .find(|p| p.context == context)
+                .ok_or(
+                    "未找到 Strata 运行环境预设，请检查本机 compact-4k.json 或 compact-8k.json。",
+                )?,
+        }
+        .bind(model, vision)?;
         if !preset.directory.join(r"python\python.exe").is_file()
             || !preset.directory.join(r"serve\server.py").is_file()
         {
@@ -148,8 +223,13 @@ impl Preset {
         serde_json::to_writer(&file, &self.config)
             .map_err(|e| format!("写入 Strata 启动配置失败：{e}"))?;
         let config = file.into_temp_path();
+        let entry = if self.bundled {
+            "-I -B portable.py"
+        } else {
+            "-m serve.server"
+        };
         let args = format!(
-            "-u -m serve.server --engine strata --config \"{}\" --port {port} --host 127.0.0.1 --offline --no-fit-max-tokens",
+            "-u {entry} --engine strata --config \"{}\" --port {port} --host 127.0.0.1 --offline --no-fit-max-tokens",
             config.display()
         );
         let (job, output) = JobProcess::spawn(
@@ -166,6 +246,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn portable_preset_uses_current_package_and_selected_weights() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("offline copy");
+        let engine = root.join(r"components\shapes\q4_lite\engine\cuda13");
+        fs::create_dir_all(&engine).unwrap();
+        fs::create_dir(root.join("tokenizer")).unwrap();
+        fs::write(root.join("portable.py"), []).unwrap();
+        fs::write(engine.join("strata-q4-lite.exe"), []).unwrap();
+        assert!(Preset::portable(root.clone(), 4096).is_err());
+        fs::write(root.join(r"tokenizer\tokenizer.json"), []).unwrap();
+        let weights = dir.path().join("my model.strata");
+        fs::write(&weights, b"STRATA\0").unwrap();
+        fs::write(dir.path().join(PLE_Q4), b"GGUF").unwrap();
+        for context in [4096, 8192] {
+            let preset = Preset::portable(root.clone(), context)
+                .unwrap()
+                .bind(&weights, "")
+                .unwrap();
+            assert_eq!(preset.config["cwd"], json!(root));
+            assert_eq!(preset.config["tokenizer"], json!(root.join("tokenizer")));
+            assert_eq!(preset.config["args"][1], json!(weights));
+            assert_eq!(preset.config["args"][3], json!(dir.path().join(PLE_Q4)));
+            assert_eq!(preset.config["args"][5], context.to_string());
+        }
+    }
+
+    #[test]
     fn reads_compact_pair_and_requires_matching_context() {
         let dir = tempfile::tempdir().unwrap();
         let config = dir.path().join("compact-8k.json");
@@ -173,29 +280,34 @@ mod tests {
         let ple = dir.path().join("PLE-Q4.gguf");
         let data = serde_json::json!({
             "exe": "component:strata-q4-lite/strata-q4-lite", "cwd": dir.path(),
+            "model_name": "preset-name",
             "args": ["--model", model, "--ple-gguf", ple, "--max-ctx", "8192"]
         });
         fs::write(&config, data.to_string()).unwrap();
         let preset = read_preset(config.clone(), 8192).unwrap().unwrap();
         assert_eq!(preset.model, model);
         assert_eq!(preset.ple, ple);
-        let downloaded = dir.path().join("Qwen4-35B-A3B-Balanced.strata");
-        fs::write(&downloaded, b"STRATA\0").unwrap();
-        let sidecar = dir.path().join(PLE_Q4);
+        let downloaded = dir.path().join("custom-v3.STRATA");
+        fs::write(&downloaded, b"custom format").unwrap();
+        let downloaded = validate_file(&downloaded.to_string_lossy(), "strata").unwrap();
+        let sidecar = downloaded.with_file_name(PLE_Q4);
         fs::write(&sidecar, b"GGUF").unwrap();
-        let bound = preset.bind(&downloaded).unwrap();
+        let bound = preset.bind(&downloaded, "").unwrap();
         assert_eq!(bound.config["args"][1], json!(downloaded));
         assert_eq!(bound.config["args"][3], json!(sidecar));
         assert_eq!(bound.config["args_derived"], bound.config["args"]);
-        let abliterated = dir.path().join("Qwen4-35B-A3B-Compact-abliterated.strata");
-        fs::write(&abliterated, b"STRATA\0").unwrap();
+        let vision = downloaded.with_file_name("picture.strata");
+        fs::write(&vision, b"STRATA\0").unwrap();
         let bound = read_preset(config.clone(), 8192)
             .unwrap()
             .unwrap()
-            .bind(&abliterated)
+            .bind(&downloaded, &vision.to_string_lossy())
             .unwrap();
-        assert_eq!(bound.config["args"][1], json!(abliterated));
-        assert_eq!(bound.config["args"][3], json!(sidecar));
+        assert_eq!(bound.config["model_name"], "preset-name");
+        assert_eq!(bound.config["args"][6], "--vision");
+        assert_eq!(bound.config["args"][7], json!(vision));
+        assert_eq!(bound.config["args_derived"], bound.config["args"]);
+        assert!(vision_file(&downloaded.to_string_lossy(), &downloaded).is_err());
         assert_eq!(fs::read_to_string(&config).unwrap(), data.to_string());
         assert!(read_preset(config, 4096).is_err());
     }

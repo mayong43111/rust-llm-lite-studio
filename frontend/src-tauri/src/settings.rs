@@ -10,6 +10,16 @@ use std::{
 pub fn base() -> Result<PathBuf> {
     Ok(PathBuf::from(env::var("LOCALAPPDATA")?).join(r"Programs\LiteAssistant"))
 }
+
+pub fn portable_root() -> Result<Option<PathBuf>> {
+    let exe = env::current_exe()?;
+    let root = exe.parent().context("无法确定应用目录")?;
+    Ok(root
+        .join(r"runtime\portable.flag")
+        .try_exists()?
+        .then(|| root.to_owned()))
+}
+
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Model {
     #[default]
@@ -285,7 +295,10 @@ impl Settings {
     }
     pub fn general_dir(&self) -> Result<PathBuf> {
         if self.model_dir.trim().is_empty() {
-            Ok(base()?.join("models"))
+            match portable_root()? {
+                Some(root) => Ok(root.join("models")),
+                None => Ok(base()?.join("models")),
+            }
         } else {
             Self::checked_dir(&self.model_dir)
         }

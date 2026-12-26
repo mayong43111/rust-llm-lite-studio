@@ -30,26 +30,7 @@ impl Engine {
                     && !is_ple(name)
                     && crate::hub::shard(name).is_none_or(|(_, index, _)| index == 1)
             }
-            Self::Strata => matches!(
-                lower.as_str(),
-                "qwen4-35b-a3b-compact.strata"
-                    | "qwen4-35b-a3b-compact-abliterated.strata"
-                    | "qwen4-35b-a3b-balanced.strata"
-                    | "qwen4-35b-a3b-ultra.strata"
-            ),
+            Self::Strata => lower.ends_with(".strata"),
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn strata_accepts_compact_abliterated_without_accepting_other_components() {
-        assert!(Engine::Strata.accepts(Path::new("Qwen4-35B-A3B-Compact-abliterated.strata")));
-        assert!(!Engine::Strata.accepts(Path::new("Qwen4-35B-A3B-MTP.strata")));
-        assert!(!Engine::Strata.accepts(Path::new("Qwen4-35B-A3B-Balanced-v3-abliterated.strata")));
-        assert!(!Engine::Llama.accepts(Path::new("Qwen4-35B-A3B-Compact-abliterated.strata")));
     }
 }

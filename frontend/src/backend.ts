@@ -102,7 +102,7 @@ export function layoutBrowser(rect: DOMRect | null, busy: boolean, onEvent: (eve
 export const resolveAgentApproval = (requestId: string, approvalId: string, approved: boolean): Promise<void> =>
   invoke('resolve_agent_approval', { requestId, approvalId, approved })
 
-export const defaultEngine = (): Promise<string> => invoke('default_engine')
+export const defaultEngine = (backend: string, current: string): Promise<string> => invoke('default_engine', { backend, current })
 export const chooseFile = (kind: 'engine' | 'model' | 'strata'): Promise<string | null> => invoke('choose_file', { kind })
 export const chooseDirectory = (): Promise<string | null> => invoke('choose_directory')
 export const listModels = (directory: string, engine: Engine): Promise<LocalModel[]> => invoke('list_models', { directory, engine })

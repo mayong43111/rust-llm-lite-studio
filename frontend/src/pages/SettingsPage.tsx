@@ -145,7 +145,7 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
                       </div></div>
                       {strata ? <>
                         <div className="backend-row"><span>上下文预设</span><div className="segmented">{['4096', '8192'].map((size) => <button key={size} className={fields.context === size ? 'selected' : ''} aria-pressed={fields.context === size} onClick={() => set('context', size)}>{size}</button>)}</div></div>
-                        <div className="settings-note">{fields.modelPath ? displayPath(fields.modelPath) : '请在「模型管理」选择 Qwen4 Compact、Balanced 或 Ultra。'}<br />需已安装 Strata q4-lite 运行环境和对应的本机预设。应用将自动加载 PLE 组件。</div>
+                        <div className="settings-note">{fields.modelPath ? displayPath(fields.modelPath) : '请在「模型管理」选择 .strata 主模型。'}<br />使用 x64 离线包或本机 Strata q4-lite 预设，自动加载同目录 PLE 组件。</div>
                       </> : <>
                         <div className="backend-row"><span>推理后端</span><div className="segmented">{(['CPU', 'OpenCL', 'Vulkan'] as const).map((item) => <button key={item} className={fields.backend === item ? 'selected' : ''} aria-pressed={fields.backend === item} onClick={() => set('backend', item)}>{item}</button>)}</div></div>
                         <div className="parameter-list">{numberField('上下文', 'context', 512, 1048576, 512)}{numberField('CPU 线程', 'threads', 1, 256, 1)}{fields.backend !== 'CPU' && numberField('GPU 层数', 'layers', 0, 999, 1)}</div>

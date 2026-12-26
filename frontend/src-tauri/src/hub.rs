@@ -176,7 +176,8 @@ pub struct File {
 }
 impl File {
     pub fn vision(&self) -> bool {
-        self.name.to_ascii_lowercase().contains("mmproj")
+        let lower = self.name.to_ascii_lowercase();
+        lower.ends_with(".gguf") && lower.contains("mmproj")
     }
     fn validate(&self) -> Result<()> {
         ensure!(
@@ -335,7 +336,7 @@ impl Repo {
                 repo.skipped += 1;
                 continue;
             }
-            if engine == Engine::Strata && is_ple(name) {
+            if engine == Engine::Strata && !Engine::Strata.accepts(Path::new(name)) {
                 components.push(file);
             } else if let Some((key, _, n)) = shard(name) {
                 groups.entry((key, n)).or_insert_with(Vec::new).push(file);
@@ -371,7 +372,7 @@ impl Repo {
             });
             ensure!(
                 !repo.variants.is_empty(),
-                "没有支持的 Qwen4 Compact、Balanced 或 Ultra 主模型与同目录 PLE 组件，请检查版本和 SHA-256。"
+                "未找到可配对的 .strata 文件与同目录 PLE 组件，请检查文件和 SHA-256。"
             );
         }
         ensure!(
@@ -944,11 +945,11 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn catalog_separates_strata_weights_from_gguf_and_components() -> Result<()> {
+    fn catalog_pairs_strata_files_without_filtering_model_names() -> Result<()> {
         let file = |name: &str| json!({"Path":name,"Size":100,"Sha256":"a".repeat(64)});
         let rows = [
-            file("Qwen4-35B-A3B-Compact.strata"),
-            file("Qwen4-35B-A3B-Compact-abliterated.strata"),
+            file("custom-v3.STRATA"),
+            file("custom-ple-mmproj.strata"),
             file("Qwen4-35B-A3B-MTP.strata"),
             file("Qwen4-35B-A3B-Vision.strata"),
             file("other/Qwen4-35B-A3B-Ultra.strata"),
@@ -969,13 +970,8 @@ mod tests {
         assert_eq!(llama.variants.len(), 1);
         assert_eq!(llama.variants[0][0].name, "local.gguf");
         let repo = parse(Engine::Strata)?;
-        assert_eq!(repo.variants.len(), 2);
-        assert!(repo.variants.iter().any(|files| {
-            files[0].name == "Qwen4-35B-A3B-Compact-abliterated.strata" && files[1].name == PLE_Q4
-        }));
-        assert!(repo.variants.iter().any(|files| {
-            files[0].name == "Qwen4-35B-A3B-Compact.strata" && files[1].name == PLE_Q4
-        }));
+        assert_eq!(repo.variants.len(), 4);
+        assert!(repo.variants.iter().all(|files| files[1].name == PLE_Q4));
         let temp = tempfile::tempdir()?;
         let mut plan = Plan {
             provider: repo.provider,

@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react'
 import { Boxes, ChevronDown, Download, FolderOpen, HardDrive, Search, Trash2 } from 'lucide-react'
 import { PageTabs } from './PageTabs'
+import { DismissibleAlert } from '../DismissibleAlert'
 import { chooseDirectory, chooseFile, controlDownload, discoverModels, downloadEngine, downloadTasks, enqueueDownload, previewModelRemoval, projectorForModel, registerModel, removeModel, setModelProjector } from '../backend'
 import type { Connection, DownloadTask, LocalModel, ModelRepo } from '../backend'
 import { networkOptions } from '../settings'
@@ -27,7 +28,7 @@ const tabs: { id: ModelTab; label: string }[] = [
   { id: 'downloads', label: '下载任务' },
 ]
 
-export function ModelsPage({ hidden, onNetwork, onEngine, onInstalling, connection, port, onPort, onConnect, connecting, loadingModelPath, blocked, connectionError, desktop, settings, models, modelsError, onSaveSettings, onRefresh, onStart, onStop }: {
+export function ModelsPage({ hidden, onNetwork, onEngine, onInstalling, connection, port, onPort, onConnect, connecting, loadingModelPath, blocked, connectionError, desktop, settings, models, onDismissError, onSaveSettings, onRefresh, onStart, onStop }: {
   hidden: boolean
   onInstalling: (busy: boolean) => void
   onEngine: () => void
@@ -43,7 +44,7 @@ export function ModelsPage({ hidden, onNetwork, onEngine, onInstalling, connecti
   desktop: boolean
   settings: AppSettings
   models: LocalModel[]
-  modelsError: string
+  onDismissError: () => void
   onSaveSettings: (settings: AppSettings) => boolean
   onRefresh: () => void
   onStart: (settings: AppSettings) => void
@@ -75,7 +76,7 @@ export function ModelsPage({ hidden, onNetwork, onEngine, onInstalling, connecti
   })
   const pick = async (kind: 'engine' | 'projector' | 'directory') => {
     try {
-      const value = kind === 'directory' ? await chooseDirectory() : await chooseFile(kind === 'engine' ? 'engine' : 'model')
+      const value = kind === 'directory' ? await chooseDirectory() : await chooseFile(kind === 'engine' ? 'engine' : strata ? 'strata' : 'model')
       if (!value) return
       if (kind === 'directory') setDirectory(value)
       else if (kind === 'engine') setEngine(value)
@@ -197,10 +198,10 @@ export function ModelsPage({ hidden, onNetwork, onEngine, onInstalling, connecti
                 <button className="secondary-button" disabled={!desktop} onClick={onRefresh}>刷新</button>
               </div>
             </div>
-            {(connectionError || modelsError || pickerError) && <p className="connection-error" role="alert">{connectionError || modelsError || pickerError}</p>}
+            <DismissibleAlert message={connectionError || pickerError} onDismiss={connectionError ? onDismissError : () => setPickerError('')} />
             {!models.length && <div className="empty-panel compact-empty">
               <div className="empty-icon"><HardDrive size={19} /></div>
-              <div><strong>未发现本地模型</strong><span>{strata ? '可添加 Qwen4 .strata 主模型，或在发现模型中下载配套权重。' : '可添加 GGUF 文件，或在通用配置中选择模型目录。'}</span></div>
+              <div><strong>未发现本地模型</strong><span>{strata ? '可添加本地 .strata 文件，或在发现模型中下载配套权重。' : '可添加 GGUF 文件，或在通用配置中选择模型目录。'}</span></div>
             </div>}
             {!!models.length && <div className="model-list">{models.map((model) => <article className="model-card local-model-card" key={model.path}>
               <div className="model-icon"><Boxes size={19} /></div>
@@ -209,14 +210,16 @@ export function ModelsPage({ hidden, onNetwork, onEngine, onInstalling, connecti
                 <button className="model-delete" disabled={!desktop || connecting || blocked || removing} aria-label={`删除模型 ${model.name}`} title="删除模型" onClick={() => void remove(model.path)}><Trash2 size={15} />删除</button>
                 <button className="secondary-button" disabled={!desktop || connecting || blocked || removing} onClick={() => launch(model)}>{loadingModelPath === model.path ? '加载中…' : '使用'}</button>
               </div>
-              {strata ? <div className="model-options">Strata · 上下文 {settings.context} · 自动加载 PLE 组件</div> : <div className="model-options">
+              <div className="model-options">
+                {strata && <span>Strata · 上下文 {settings.context} · 自动加载 PLE 组件</span>}
                 <button className="text-button" aria-expanded={editingModel === model.path} onClick={() => { setEditingModel(editingModel === model.path ? null : model.path); setProjector(projectorForModel(model, settings)); setPickerError('') }}>视觉组件配置</button>
                 {editingModel === model.path && <div className="projector-editor">
-                  <label className="field-label">视觉组件（可选）<div className="path-field"><input value={displayPath(editedProjector)} onChange={(event) => setProjector(event.target.value)} placeholder="留空以自动关联下载的组件" /><button className="secondary-button" disabled={!desktop} onClick={() => void pick('projector')}><FolderOpen size={15} />浏览</button></div></label>
+                  <label className="field-label">视觉组件（可选）<div className="path-field"><input value={displayPath(editedProjector)} onChange={(event) => setProjector(event.target.value)} placeholder={strata ? '选择 Vision .strata，留空沿用预设' : '留空以自动关联下载的组件'} /><button className="secondary-button" disabled={!desktop} onClick={() => void pick('projector')}><FolderOpen size={15} />浏览</button></div></label>
+                  {strata && <span>保存后重新加载主模型生效。</span>}
                   <button className="secondary-button" disabled={!desktop} onClick={() => void saveProjector(model)}>保存组件</button>
                   {pickerError && <p className="connection-error projector-error" role="alert">{pickerError}</p>}
                 </div>}
-              </div>}
+              </div>
             </article>)}</div>}
             {!strata && !connection && <details className="surface-card expandable-card connection-card">
               <summary><span>连接已有服务</span><ChevronDown size={16} /></summary>
@@ -233,7 +236,7 @@ export function ModelsPage({ hidden, onNetwork, onEngine, onInstalling, connecti
               {settings.engine === 'llama-server' ? <>
                 <div className="field-label"><label htmlFor="engine-path">llama-server 引擎文件</label><div className="path-field"><input id="engine-path" value={displayPath(engine)} onChange={(event) => setEngine(event.target.value)} placeholder="选择 llama-server.exe" /><button className="secondary-button" disabled={!desktop} onClick={() => void pick('engine')}><FolderOpen size={15} />浏览</button></div></div>
                 <button className="secondary-button" disabled={!desktop || engineBusy} onClick={() => void getEngine()}>{engineBusy ? '下载引擎中…' : `下载 llama-server（${settings.backend}）`}</button>
-              </> : <p className="service-hint">Strata 使用本机预设，不需要 llama-server。</p>}
+              </> : <p className="service-hint">Strata 优先使用离线包内的运行环境，否则使用本机预设。</p>}
               {pickerError && <p className="connection-error" role="alert">{pickerError}</p>}
               <div className="card-actions"><button className="secondary-button" onClick={() => onSaveSettings({ ...settings, modelDirectory: directory, enginePath: engine })}>保存配置</button></div>
             </details>
@@ -247,7 +250,7 @@ export function ModelsPage({ hidden, onNetwork, onEngine, onInstalling, connecti
               </div>
               <div className="search-field"><Search size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} aria-label="搜索模型" placeholder="搜索模型名称或输入仓库地址" onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && query.trim()) void search() }} /><button className="primary-button" disabled={!desktop || catalogBusy || !query.trim()} onClick={() => void search()}>{catalogBusy ? '搜索中…' : '搜索'}</button></div>
             </section>
-            {strata && <p className="settings-note">支持 Qwen4-35B-A3B 的 Compact、Balanced、Ultra 和 Compact-abliterated。下载包含主模型和同目录 PLE 组件（优先 Q4），不含引擎和分词器。运行需本机 Strata q4-lite 预设。</p>}
+            {strata && <p className="settings-note">请自行选择 .strata 主模型，列表可能包含 MTP、Vision 等辅助文件。下载包含同目录 PLE 组件（优先 Q4），不含引擎和分词器。可使用 x64 离线包或本机 Strata q4-lite 预设。</p>}
             {!catalogBusy && !catalogStatus && !repo && !results.length && <details className="recommendations" open>
               <summary><span>推荐模型</span><ChevronDown size={16} /></summary>
               <div className="model-list">{recommendations[settings.engine].map((model) => <article className="model-card" key={model.name}>
