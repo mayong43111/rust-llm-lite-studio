@@ -101,6 +101,14 @@ fn main() {
         .manage(catalog::Downloads::default())
         .invoke_handler(tauri::generate_handler![
             confirm_chat_action,
+            backend::agent::knowledge::knowledge_list,
+            backend::agent::knowledge::knowledge_import,
+            backend::agent::knowledge::knowledge_edit,
+            backend::agent::knowledge::knowledge_delete,
+            backend::agent::knowledge::knowledge_save_page,
+            backend::agent::knowledge::knowledge_read,
+            backend::agent::knowledge::knowledge_generate,
+            backend::agent::knowledge::knowledge_chat,
             backend::agent::daily::daily_load,
             backend::agent::daily::daily_configure,
             backend::agent::daily::daily_delete,

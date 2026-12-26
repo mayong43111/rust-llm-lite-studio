@@ -5,6 +5,31 @@ import type { Engine } from './settings'
 export type Connection = { port: number; model: string; vision: boolean }
 export type ChatInput = { role: 'user' | 'assistant'; content: string; images?: string[] }
 export type InferenceOptions = { temperature: number; topP: number; maxTokens: number }
+
+export type Library = { id: string; name: string; folder: string; files: string[]; warnings: string[]; revision: string }
+export type WikiPage = { title: string; markdown: string; first: number; last: number; edit?: { sources: string[] } }
+export type Evidence = { file: string; part: number; text: string }
+type KnowledgeEvent = { type: 'progress' | 'delta'; text: string } | { type: 'sources'; sources: Evidence[] }
+
+export const knowledgeList = () => invoke<Library[]>('knowledge_list')
+export const knowledgeImport = (name: string, id?: string) => invoke<Library | null>('knowledge_import', { name, id })
+export const knowledgeEdit = (id: string, name: string, changeFolder: boolean) => invoke<Library | null>('knowledge_edit', { id, name, changeFolder })
+export const knowledgeDelete = (id: string) => invoke<boolean>('knowledge_delete', { id })
+export const knowledgeSavePage = (id: string, revision: string, page: number, title: string, markdown: string) =>
+  invoke<WikiPage>('knowledge_save_page', { id, revision, page, title, markdown })
+export const knowledgeRead = (id: string, file?: number) => invoke<WikiPage[]>('knowledge_read', { id, file })
+
+export function knowledgeGenerate(id: string, requestId: string, progress: (text: string) => void) {
+  const channel = new Channel<KnowledgeEvent>()
+  channel.onmessage = (event) => { if (event.type === 'progress') progress(event.text) }
+  return invoke<'completed' | 'cancelled'>('knowledge_generate', { id, requestId, onEvent: channel })
+}
+
+export function knowledgeChat(id: string, requestId: string, messages: ChatInput[], options: InferenceOptions, onEvent: (event: KnowledgeEvent) => void) {
+  const channel = new Channel<KnowledgeEvent>()
+  channel.onmessage = onEvent
+  return invoke<'completed' | 'cancelled'>('knowledge_chat', { id, requestId, messages, options, onEvent: channel })
+}
 export type StartOptions = { engine: Engine; enginePath: string; modelPath: string; projectorPath: string; backend: 'CPU' | 'OpenCL' | 'Vulkan'; context: number; threads: number; layers: number }
 export type LocalModel = { path: string; name: string; size: number; projectorPath: string | null }
 export type NetworkOptions = { engine: Engine; modelProxy: string; proxyMode: string; route: string; mirrors: string; modelDirectory: string }

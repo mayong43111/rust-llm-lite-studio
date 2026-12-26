@@ -29,6 +29,8 @@ import {
 } from 'lucide-react'
 import { ConsolePage } from './pages/ConsolePage'
 import { DailyPage } from './pages/DailyPage'
+import { KnowledgePage } from './pages/KnowledgePage'
+import { knowledgeChat, type Evidence, type Library } from './backend'
 import { BrowserPane } from './BrowserPane'
 import { browserRegion, navigateBrowser, type ListContext, type RegionStatus } from './backend'
 import { ModelsPage } from './pages/ModelsPage'
@@ -46,6 +48,7 @@ import './pages.css'
 
 type Draft = {
   id: string
+  libraryId?: string
   text: string
   updatedAt: number
   messages: ChatMessage[]
@@ -60,6 +63,7 @@ type ChatMessage = {
   error?: string
   attachments?: Attachment[]
   steps?: AgentStep[]
+  sources?: Evidence[]
   completedAt?: number
   elapsedMs?: number
   tokens?: number | null
@@ -76,7 +80,7 @@ type StoredDrafts = {
 }
 
 const STORAGE_KEY = 'lite-assistant.drafts.v1'
-type Page = 'chat' | 'daily' | 'models' | 'console' | 'settings'
+type Page = 'chat' | 'daily' | 'knowledge' | 'models' | 'console' | 'settings'
 
 function createDraft(): Draft {
   return { id: crypto.randomUUID(), text: '', updatedAt: Date.now(), messages: [], attachments: [] }
@@ -99,6 +103,9 @@ function validMessage(message: unknown): message is ChatMessage {
     (!('tokens' in message) || message.tokens === null || typeof message.tokens === 'number') &&
     (!('speed' in message) || message.speed === null || typeof message.speed === 'number') &&
     (!('attachments' in message) || (Array.isArray(message.attachments) && message.attachments.every(validAttachment))) &&
+    (!('sources' in message) || (Array.isArray(message.sources) && message.sources.every((source: unknown) =>
+      typeof source === 'object' && source !== null && 'file' in source && typeof source.file === 'string' &&
+      'text' in source && typeof source.text === 'string' && 'part' in source && typeof source.part === 'number'))) &&
     (!('steps' in message) || (Array.isArray(message.steps) && message.steps.every((step: unknown) =>
       typeof step === 'object' && step !== null && 'id' in step && typeof step.id === 'string' &&
       'kind' in step && (step.kind === 'command' || step.kind === 'search' || step.kind === 'browser') &&
@@ -122,6 +129,7 @@ function loadDrafts(): StoredDrafts {
       data.drafts.every((draft: unknown) =>
         typeof draft === 'object' && draft !== null &&
         'id' in draft && typeof draft.id === 'string' &&
+        (!('libraryId' in draft) || (typeof draft.libraryId === 'string' && /^[a-f0-9]{64}$/.test(draft.libraryId))) &&
         'text' in draft && typeof draft.text === 'string' &&
         'updatedAt' in draft && typeof draft.updatedAt === 'number' &&
         (!('attachments' in draft) || (Array.isArray(draft.attachments) && draft.attachments.every(validAttachment))) &&
@@ -201,6 +209,9 @@ function App() {
   const [addingImage, setAddingImage] = useState(false)
   const [generation, setGeneration] = useState<Generation | null>(null)
   const [dailyBusy, setDailyBusy] = useState(false)
+  const [wikiBusy, setWikiBusy] = useState(false)
+  const [libraries, setLibraries] = useState<Library[]>([])
+  const taskBusy = dailyBusy || wikiBusy
   const [reportUrl, setReportUrl] = useState('')
   const [progress, setProgress] = useState('')
   const [allowAll, setAllowAll] = useState(false)
@@ -322,7 +333,7 @@ function App() {
 
   function saveSettings(next: AppSettings): boolean {
     if (settingsInitial.error) return false
-    if (next.engine !== settings.engine && (connection || connecting || installingEngine || dailyBusy || generationRef.current)) {
+    if (next.engine !== settings.engine && (connection || connecting || installingEngine || taskBusy || generationRef.current)) {
       setSettingsError('切换引擎前请先停止模型并结束当前任务。')
       return false
     }
@@ -497,10 +508,11 @@ function App() {
   }, [])
 
   async function submit() {
-    if (dailyBusy) { setChatError('日报正在生成，请先等待完成或停止日报。'); return }
+    if (taskBusy) { setChatError(wikiBusy ? '正在整理 Wiki，请等待完成或停止整理。' : '日报正在生成，请先等待完成或停止日报。'); return }
     const draft = draftsRef.current.find((item) => item.id === activeIdRef.current)
     if (!draft || !connection || generationRef.current || addingImage || regionStarting || region?.state === 'picking' || (!draft.text.trim() && !draft.attachments.length)) return
-    const scope = browserVisible ? region?.id : undefined
+    if (draft.libraryId && !libraries.some((item) => item.id === draft.libraryId)) { setChatError('此会话的知识库不可用，请检查资料或新建对话。'); return }
+    const scope = browserVisible && !draft.libraryId ? region?.id : undefined
     if (draft.attachments.length && !connection.vision) { setChatError('当前模型不支持图片，请启用匹配的视觉组件。'); return }
     const input: { role: 'user' | 'assistant'; content: string; attachments?: Attachment[] }[] = []
     for (let i = 0; !scope && i + 1 < draft.messages.length; i += 2) {
@@ -523,7 +535,7 @@ function App() {
       messages: item.messages.map((message) => message.id === answer.id ? change(message) : message),
     }))
     try {
-      const context = [...input.slice(-100), { role: 'user' as const, content: question.content, attachments: question.attachments }]
+      const context = [...input.slice(draft.libraryId ? -2 : -100), { role: 'user' as const, content: question.content, attachments: question.attachments }]
       let remaining = 3
       const payload: ChatInput[] = []
       for (const item of context.slice().reverse()) {
@@ -539,7 +551,10 @@ function App() {
       const started = performance.now()
       const previous = lastList.current
       const listContext = browserVisible && previous && previous.answerId === draft.messages.at(-1)?.id && previous.scope === scope ? previous.context : undefined
-      const outcome = await agentChat(request.id, payload, options, browserVisible, scope, listContext, Number(settings.browserReadChars), (event) => {
+      const outcome = draft.libraryId ? await knowledgeChat(draft.libraryId, request.id, payload, options, (event) => {
+        if (event.type === 'sources') updateAnswer((message) => ({ ...message, sources: event.sources }))
+        else if (event.type === 'delta') updateAnswer((message) => ({ ...message, content: message.content + event.text }))
+      }) : await agentChat(request.id, payload, options, browserVisible, scope, listContext, Number(settings.browserReadChars), (event) => {
         if (event.type === 'progress') setProgress(event.text)
         else if (event.type === 'listContext') lastList.current = { answerId: answer.id, scope, context: event.context }
         else if (event.type === 'delta') updateAnswer((message) => ({ ...message, content: message.content + event.text }))
@@ -646,13 +661,15 @@ function App() {
     input.focus()
   }
 
-  function newChat() {
+  function newChat(libraryId?: string) {
     setPage('chat')
-    const existing = draftsRef.current.find((draft) => !draft.text.trim() && !draft.messages.length && !draft.attachments.length)
+    if (libraryId) setBrowserOpen(false)
+    setChatError('')
+    const existing = draftsRef.current.find((draft) => draft.libraryId === libraryId && !draft.text.trim() && !draft.messages.length && !draft.attachments.length)
     if (existing) {
       saveDrafts(draftsRef.current, existing.id)
     } else {
-      const draft = createDraft()
+      const draft = { ...createDraft(), libraryId }
       saveDrafts([draft, ...draftsRef.current], draft.id)
     }
     requestAnimationFrame(() => inputRef.current?.focus())
@@ -665,7 +682,7 @@ function App() {
     const remaining = draftsRef.current.filter((draft) => draft.id !== id)
     const removed = draftsRef.current.find((draft) => draft.id === id)
     if (clearCurrent || remaining.length === 0) {
-      const draft = createDraft()
+      const draft = { ...createDraft(), libraryId: clearCurrent ? removed?.libraryId : undefined }
       saveDrafts([draft, ...remaining], draft.id)
       setChatError('')
       inputRef.current?.focus()
@@ -685,7 +702,7 @@ function App() {
           </button>
         </div>
 
-        <button className="new-chat" aria-label="新建对话" title={sidebarCollapsed ? '新建对话' : undefined} onClick={newChat}>
+        <button className="new-chat" aria-label="新建对话" title={sidebarCollapsed ? '新建对话' : undefined} onClick={() => newChat()}>
           <Plus size={18} /><span>新建对话</span>
         </button>
 
@@ -698,6 +715,7 @@ function App() {
             {desktopAvailable && <button className={`nav-item ${browserVisible ? 'active' : ''}`} aria-label="浏览器" title={sidebarCollapsed ? '浏览器' : undefined} aria-current={browserVisible ? 'page' : undefined} onClick={() => {
               if (browserVisible) return
               setPage('chat')
+              if (active?.libraryId) newChat()
               setBrowserOpen(true)
               void expandBrowser().catch((e) => setChatError(`无法调整浏览器窗口宽度：${String(e)}`))
             }}>
@@ -705,6 +723,9 @@ function App() {
             </button>}
             {desktopAvailable && <button className={`nav-item ${page === 'daily' ? 'active' : ''}`} aria-label="日报" title={sidebarCollapsed ? '日报' : undefined} aria-current={page === 'daily' ? 'page' : undefined} onClick={() => setPage('daily')}>
               <CalendarDays size={18} /><span>{dailyBusy ? '日报 · 生成中' : '日报'}</span>
+            </button>}
+            {desktopAvailable && <button className={`nav-item ${page === 'knowledge' ? 'active' : ''}`} aria-label="知识库" title={sidebarCollapsed ? '知识库' : undefined} aria-current={page === 'knowledge' ? 'page' : undefined} onClick={() => setPage('knowledge')}>
+              <BookOpen size={18} /><span>{wikiBusy ? '知识库 · 整理中' : '知识库'}</span>
             </button>}
           </div>
           <div className="nav-group" role="group" aria-labelledby="management-heading">
@@ -731,9 +752,9 @@ function App() {
                 className="history-select"
                 aria-current={draft.id === activeId ? 'true' : undefined}
                 title={draftTitle(draft)}
-                onClick={() => { saveDrafts(drafts, draft.id); setPage('chat') }}
+                onClick={() => { if (draft.libraryId) setBrowserOpen(false); saveDrafts(drafts, draft.id); setPage('chat') }}
               >
-                <MessageCircle size={15} />
+                {draft.libraryId ? <BookOpen size={15} /> : <MessageCircle size={15} />}
                 <span>{draftTitle(draft)}</span>
               </button>
               <button className="history-delete icon-button" disabled={generation?.draftId === draft.id} aria-label={`删除对话：${draftTitle(draft).slice(0, 30)}`} onClick={() => deleteDraft(draft.id)}>
@@ -802,6 +823,9 @@ function App() {
                     }}>{children}</a>,
                   }}>{message.content}</Markdown>
                   : message.content || (message.status === 'streaming' ? '正在等待回复…' : '')}</div>
+                {message.sources?.map((source, i) => <details className="knowledge-sources" key={i}>
+                  <summary>[{i + 1}] {source.file} · 第 {source.part} 段</summary><p>{source.text}</p>
+                </details>)}
                 {!!message.steps?.length && <div className="agent-steps">{message.steps.map((step) => <section className="agent-step" key={step.id}>
                   <strong>{({ command: '命令执行', search: '网页搜索', browser: '浏览器' })[step.kind]} · {({ pending: '等待审批', running: '执行中', completed: '已完成', failed: '执行失败', rejected: '已拒绝', interrupted: '已中断' } as const)[step.status]}</strong>
                   <pre>{step.details}</pre>
@@ -867,7 +891,7 @@ function App() {
                     <div className="model-menu">
                       <div className="model-menu-title">本地模型 · {settings.engine}</div>
                       {!models.length && <div className="model-menu-empty">{desktopAvailable ? '尚未发现本地模型' : '请在桌面程序中使用本地模型'}</div>}
-                      {models.map((model) => <button key={model.path} disabled={connecting || !!generation} title={displayPath(model.path)} onClick={async () => {
+                      {models.map((model) => <button key={model.path} disabled={connecting || !!generation || taskBusy} title={displayPath(model.path)} onClick={async () => {
                         if (connection && !await confirmAction('启动所选模型？本应用启动的模型将被停止；外部服务不会被停止。')) return
                         if (modelPickerRef.current) modelPickerRef.current.open = false
                         void start(model.path, { ...settings, projectorPath: projectorForModel(model, settings) })
@@ -875,11 +899,26 @@ function App() {
                       <button onClick={() => { if (modelPickerRef.current) modelPickerRef.current.open = false; setPage('models') }}>管理模型与下载 <span>→</span></button>
                     </div>
                   </details>
+                  {desktopAvailable && !browserVisible && <label className="knowledge-picker" title="切换知识库会新建独立会话，保留原对话">
+                    <BookOpen size={15} />
+                    <select aria-label="对话知识库" disabled={!!generation || addingImage} value={active?.libraryId ?? ''} onChange={(e) => {
+                      if (e.target.value === 'manage') setPage('knowledge')
+                      else newChat(e.target.value || undefined)
+                    }}>
+                      <option value="">不使用知识库</option>
+                      {active?.libraryId && !libraries.some((item) => item.id === active.libraryId) && <option disabled value={active.libraryId}>知识库不可用</option>}
+                      {libraries.map((item) => <option key={item.id} value={item.id} title={displayPath(item.folder)}>{item.name}</option>)}
+                      <option value="manage">管理知识库…</option>
+                    </select>
+                    <ChevronDown size={14} />
+                  </label>}
                   <span className="composer-divider" aria-hidden="true" />
+                  {active?.libraryId ? <span className="knowledge-mode">仅依据原文</span> : <>
                   <button className={`composer-tool approval-toggle ${allowAll ? 'active' : ''}`} disabled={!!generation && !allowAll} aria-pressed={allowAll} title={allowAll ? '回车、表单提交和可识别的发送、发布仍需确认，点击恢复手动审批' : '工具逐次审批，点击切换为全部允许'} onClick={() => setApprovalMode(!allowAll)}><ShieldCheck size={16} /><span>{allowAll ? '全部允许' : '手动审批'}</span></button>
                   <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void attach(files) }} />
                   <button className="composer-tool" disabled={addingImage} aria-label="添加图片" title="添加图片" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
                   <button className="composer-tool" disabled={addingImage} aria-label="截图" title={desktopAvailable ? '拖框截图（Esc 取消，结果复制到剪贴板）' : '选择屏幕或窗口并截图'} onClick={() => void attach('screenshot')}><Scan size={16} /></button>
+                  </>}
                 </div>
                 {generation
                   ? <button className="send-button stopping-button" disabled={stopping} aria-label="停止生成" title="停止生成" onClick={() => void stop()}><Square size={13} fill="currentColor" /></button>
@@ -889,15 +928,17 @@ function App() {
           </div>
         </div>
       </main>
-      {desktopAvailable && <DailyPage hidden={page !== 'daily'} connected={!!connection} blocked={!!generation || connecting || !!loadingModelPath} onBusy={setDailyBusy} onOpen={(url) => {
+      {desktopAvailable && <KnowledgePage hidden={page !== 'knowledge'} libraries={libraries} onChange={setLibraries} connected={!!connection} blocked={!!generation || dailyBusy || connecting || !!loadingModelPath} onBusy={setWikiBusy} onAsk={newChat} />}
+      {desktopAvailable && <DailyPage hidden={page !== 'daily'} connected={!!connection} blocked={!!generation || wikiBusy || connecting || !!loadingModelPath} onBusy={setDailyBusy} onOpen={(url) => {
+        if (active?.libraryId) newChat()
         setPage('chat')
         setBrowserOpen(true)
         setReportUrl(url)
         void expandBrowser().catch((error) => setChatError(String(error)))
       }} />}
-      <ModelsPage key={settings.engine} hidden={page !== 'models'} onEngine={openEngineSettings} onInstalling={setInstallingEngine} onNetwork={() => { setSettingsSection('network'); setPage('settings') }} connection={connection} port={port} onPort={setPort} onConnect={() => void connect()} connecting={connecting} loadingModelPath={loadingModelPath} blocked={!!generation || dailyBusy} connectionError={connectionError || settingsError} desktop={desktopAvailable} settings={settings} models={models} modelsError={modelsError} onSaveSettings={saveSettings} onRefresh={refreshModels} onStart={(next) => void start(next.modelPath, next)} onStop={() => void stopRuntime()} />
+      <ModelsPage key={settings.engine} hidden={page !== 'models'} onEngine={openEngineSettings} onInstalling={setInstallingEngine} onNetwork={() => { setSettingsSection('network'); setPage('settings') }} connection={connection} port={port} onPort={setPort} onConnect={() => void connect()} connecting={connecting} loadingModelPath={loadingModelPath} blocked={!!generation || taskBusy} connectionError={connectionError || settingsError} desktop={desktopAvailable} settings={settings} models={models} modelsError={modelsError} onSaveSettings={saveSettings} onRefresh={refreshModels} onStart={(next) => void start(next.modelPath, next)} onStop={() => void stopRuntime()} />
       <ConsolePage key={`console-${settings.engine}`} hidden={page !== 'console'} connected={!!connection} engine={settings.engine} />
-      <SettingsPage hidden={page !== 'settings'} section={settingsSection} onSection={setSettingsSection} theme={theme} onTheme={changeTheme} connection={connection} settings={settings} activeSettings={activeSettings} onSave={saveSettings} busy={connecting || !!generation || dailyBusy || installingEngine} onRestart={() => { if (window.confirm('重启由本应用管理的模型？')) void start() }} />
+      <SettingsPage hidden={page !== 'settings'} section={settingsSection} onSection={setSettingsSection} theme={theme} onTheme={changeTheme} connection={connection} settings={settings} activeSettings={activeSettings} onSave={saveSettings} busy={connecting || !!generation || taskBusy || installingEngine} onRestart={() => { if (window.confirm('重启由本应用管理的模型？')) void start() }} />
     </div>
   )
 }

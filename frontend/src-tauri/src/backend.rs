@@ -368,7 +368,7 @@ mod tests {
     use tauri::ipc::InvokeResponseBody;
 
     #[derive(Clone, Copy, PartialEq)]
-    enum MockMode {
+    pub(super) enum MockMode {
         Reply,
         ChangedModel,
         Slow,
@@ -376,7 +376,9 @@ mod tests {
         Vision,
     }
 
-    fn mock_service(mode: MockMode) -> (u16, std::thread::JoinHandle<Vec<serde_json::Value>>) {
+    pub(super) fn mock_service(
+        mode: MockMode,
+    ) -> (u16, std::thread::JoinHandle<Vec<serde_json::Value>>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         listener.set_nonblocking(true).unwrap();

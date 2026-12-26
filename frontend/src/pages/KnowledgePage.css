@@ -1,0 +1,78 @@
+.knowledge-picker { display: flex; align-items: center; position: relative; min-width: 0; color: var(--accent); }
+.knowledge-picker svg { position: absolute; left: 8px; pointer-events: none; }
+.knowledge-picker svg:last-child { left: auto; right: 7px; color: var(--subtle); }
+.knowledge-picker select { appearance: none; min-width: 0; max-width: clamp(108px, 17vw, 190px); text-overflow: ellipsis; padding: 8px 27px 8px 29px; font: inherit; font-size: 12px; color: var(--subtle); border: 0; border-radius: 7px; background: transparent; cursor: pointer; }
+.knowledge-picker:hover select, .knowledge-picker select:focus { background: var(--soft); }
+.knowledge-picker option { background: var(--surface); color: var(--text); }
+.knowledge-mode { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.knowledge-sources { color: var(--subtle); padding: 6px 0; font-size: 13px; }
+.knowledge-sources p, .wiki-text { white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.knowledge { container-type: inline-size; }
+.knowledge-tools { display: flex; align-items: center; gap: 8px; padding: 12px 18px; min-height: 60px; border-bottom: 1px solid var(--line); }
+.knowledge-tools input, .knowledge-tools select { min-width: 0; padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: var(--surface); color: var(--text); font: inherit; font-size: 13px; }
+.knowledge-tools select { max-width: 36%; border: 0; font-weight: 600; cursor: pointer; text-overflow: ellipsis; }
+.knowledge-tools .icon-button { flex: none; width: 30px; height: 30px; border-radius: 7px; }
+.knowledge-tools .icon-button:hover, .knowledge-tools select:hover { background: var(--soft); color: var(--accent); }
+.knowledge-spacer { flex: 1; }
+.knowledge-editor { width: min(440px, 90vw); max-height: 90vh; padding: 22px; background: var(--surface); color: var(--text); border: 1px solid var(--line); border-radius: 14px; box-shadow: 0 16px 60px #0002; }
+.knowledge-editor.page { width: min(720px, 90vw); }
+.knowledge-editor::backdrop { background: #101b1966; }
+.knowledge-editor form { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; font-size: 13px; }
+.knowledge-editor h2 { margin: 0; font-size: 17px; }
+.knowledge-editor p { margin: 6px 0 0; color: var(--muted); overflow-wrap: anywhere; }
+.knowledge-editor input, .knowledge-editor textarea { width: 100%; margin-top: 7px; padding: 10px; font: inherit; color: var(--text); background: var(--soft); border: 1px solid var(--line); border-radius: 7px; }
+.knowledge-editor textarea { height: 42vh; resize: vertical; font-family: Consolas, "Microsoft YaHei UI", monospace; line-height: 1.7; }
+.knowledge-editor-actions { display: flex; align-items: center; gap: 10px; }
+.knowledge-editor-actions .text-button { color: #cc5347; }
+.wiki-meta .wiki-edit { margin-left: auto; white-space: nowrap; }
+.knowledge-note, .knowledge .storage-error { padding: 8px 18px; font-size: 12px; overflow-wrap: anywhere; }
+.knowledge-note { background: var(--accent-soft); color: var(--accent); }
+.knowledge-empty { margin: auto; padding: 30px; max-width: 560px; color: var(--subtle); line-height: 1.7; }
+.knowledge-empty svg { color: var(--accent); }
+
+.knowledge-body { flex: 1; min-height: 0; display: flex; }
+.knowledge-body aside { display: flex; flex-direction: column; flex: none; width: clamp(186px, 27%, 264px); background: var(--sidebar); border-right: 1px solid var(--line); }
+.knowledge-filter { display: flex; align-items: center; gap: 8px; margin: 16px 12px 8px; padding: 9px 10px; color: var(--muted); background: var(--surface); border: 1px solid var(--line); border-radius: 9px; }
+.knowledge-filter:focus-within { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); color: var(--accent); }
+.knowledge-filter input { flex: 1; min-width: 0; font: inherit; font-size: 12px; color: var(--text); background: transparent; border: 0; }
+.knowledge-filter input:focus { outline: none; }
+.wiki-entries { min-height: 0; overflow: auto; scrollbar-width: thin; padding: 0 10px 20px; }
+.wiki-entries h3, .knowledge-body .wiki-entries summary { display: flex; align-items: center; gap: 5px; margin: 0; padding: 12px 8px 9px; font-size: 12px; color: var(--muted); font-weight: 600; }
+.wiki-count { margin-left: auto; padding: 1px 6px; font-size: 11px; font-weight: 500; font-variant-numeric: tabular-nums; background: var(--surface); border: 1px solid var(--line); border-radius: 10px; }
+.wiki-entries button { display: grid; grid-template-columns: 18px minmax(0, 1fr); align-items: center; gap: 7px; width: 100%; margin: 2px 0; padding: 9px 8px; border: 0; background: transparent; color: var(--subtle); text-align: left; line-height: 1.5; font-size: 13px; border-radius: 7px; }
+.wiki-entries button > :first-child { justify-self: center; color: var(--muted); }
+.wiki-index { font-size: 11px; font-variant-numeric: tabular-nums; }
+.wiki-label { overflow: hidden; overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; }
+.wiki-entries button:hover { background: var(--surface); color: var(--accent); }
+.wiki-entries button[aria-current="true"] { background: var(--accent-soft); box-shadow: inset 3px 0 var(--accent); color: var(--accent); font-weight: 600; }
+.wiki-entries button[aria-current="true"] > :first-child { color: inherit; }
+.wiki-entries details { margin-top: 16px; border-top: 1px solid var(--line); }
+.wiki-entries summary::-webkit-details-marker { display: none; }
+.wiki-entries details[open] summary svg { transform: rotate(90deg); }
+.wiki-entries p { margin: 6px 8px 12px; font-size: 12px; color: var(--muted); }
+.knowledge-body footer h3 { margin: 22px 0 10px; font-size: 12px; color: var(--muted); }
+.knowledge-body button svg { flex-shrink: 0; align-self: center; }
+.knowledge-body summary, .knowledge-sources summary { cursor: pointer; color: var(--accent); font-size: 13px; }
+
+.knowledge-body article { flex: 1; min-width: 0; overflow: auto; padding: 30px 4cqw 48px; overflow-wrap: anywhere; line-height: 1.8; }
+.knowledge-body article > * { max-width: 740px; margin-inline: auto; }
+.wiki-meta, .wiki-meta button { display: flex; align-items: center; gap: 7px; font-size: 12px; color: var(--accent); }
+.knowledge-body article > h1 { font-size: clamp(22px, 3.4cqw, 30px); line-height: 1.35; letter-spacing: -.025em; margin-block: 12px 8px; }
+.knowledge-body .assistant .message-content { font-size: 15px; line-height: 1.9; }
+.knowledge-body .assistant .message-content h2 { margin-block: 26px 9px; font-size: 18px; }
+.knowledge-body .assistant .message-content h2:first-child { margin-top: 8px; }
+.knowledge-body .assistant .message-content blockquote { background: var(--soft); padding: 10px 16px; border-left-color: var(--accent); }
+.knowledge-body .assistant .message-content blockquote p:last-child { margin-bottom: 0; }
+.knowledge-body footer { border-top: 1px solid var(--line); }
+.knowledge-body footer button { display: inline-flex; gap: 6px; align-items: center; color: var(--accent); font-size: 12px; text-align: left; overflow-wrap: anywhere; }
+.knowledge-body footer button:hover { text-decoration: underline; }
+.wiki-source { background: var(--soft); border-radius: 7px; padding: 6px 10px; margin: 0 6px 6px 0; max-width: 100%; }
+.knowledge-body footer nav { display: flex; justify-content: space-between; gap: 14px; margin-top: 20px; }
+@container (max-width: 610px) {
+  .knowledge-tools { padding-inline: 8px; gap: 3px; flex-wrap: wrap; }
+  .knowledge-body aside { width: 152px; }
+  .wiki-entries { padding-inline: 6px; }
+  .knowledge-filter { margin-inline: 7px; }
+  .knowledge-body article { padding: 18px 15px; }
+}
