@@ -69,7 +69,7 @@ export function ImageModelsPage({ hidden, settings, busy, onSave }: {
       <DismissibleAlert message={error} onDismiss={() => setError('')} />
       {notice && <div role="status" className="settings-note">{notice}</div>}
       <section className="settings-group">
-        <div className="section-heading"><div><h2>标准组件包 · INT8</h2><p>独立 stable-diffusion.cpp 引擎{defaults && (defaults[2] ? '已安装' : '未安装，请将 sd-cli.exe 与 DLL 放入 runtime\\sd')}。下载使用设置中的代理与镜像。</p></div></div>
+        <div className="section-heading"><div><h2>标准组件包 · INT8</h2><p>独立 stable-diffusion.cpp 引擎{defaults && (defaults[2] ? '已安装' : '未安装，请将 sd-server.exe 与 DLL 放入 runtime\\sd')}。优先复用本地绘图服务，兼容 sd-cli.exe。下载使用设置中的代理与镜像。</p></div></div>
         <div className="surface-card">
           <div className="projector-editor">
             <label className="field-label">模型根目录<input disabled={downloading} value={current.imageDirectory} placeholder={defaults?.[0]} onChange={(e) => change('imageDirectory', e.target.value)} /></label>

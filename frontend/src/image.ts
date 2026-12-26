@@ -15,7 +15,7 @@ export function imageIntent(mode: ImageMode, text: string, attached: boolean, hi
 export function generateImage(options: { requestId: string; prompt: string; directory: string; components: { model: string; encoder: string; vae: string; lora: string }; images: string[]; steps: number; size: number }, onProgress: (message: string) => void) {
   const progress = new Channel<string>()
   progress.onmessage = onProgress
-  return invoke<{ image: string | null; warning: string | null; timing: string }>('generate_image', { options, progress })
+  return invoke<{ image: string | null; timing: string }>('generate_image', { options, progress })
 }
 
 export const stopImage = (requestId: string) => invoke<boolean>('stop_image', { requestId })

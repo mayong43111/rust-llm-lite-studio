@@ -168,8 +168,14 @@ fn client() -> Result<reqwest::Client, String> {
 }
 
 #[tauri::command]
-pub async fn connect_local(port: u16, backend: State<'_, Backend>) -> Result<Connection, String> {
-    connect(port, &backend).await
+pub async fn connect_local(
+    port: u16,
+    backend: State<'_, Backend>,
+    runtime: State<'_, crate::runtime::Runtime>,
+) -> Result<Connection, String> {
+    let connection = connect(port, &backend).await?;
+    runtime.clear_suspended()?;
+    Ok(connection)
 }
 
 #[tauri::command]

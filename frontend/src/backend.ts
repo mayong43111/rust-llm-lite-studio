@@ -112,6 +112,7 @@ export const runtimeLog = (engine: Engine): Promise<string> => invoke('runtime_l
 export const imageLog = (): Promise<string> => invoke('image_log')
 export const startModel = (options: StartOptions): Promise<Connection> => invoke('start_model', { options })
 export const stopModel = (): Promise<void> => invoke('stop_model')
+export const resumeModel = (): Promise<Connection> => invoke('resume_model')
 
 export type DailyStock = { market: string; code: string }
 export type DailySection =

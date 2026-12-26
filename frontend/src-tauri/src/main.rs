@@ -138,6 +138,7 @@ fn main() {
             runtime::runtime_log,
             runtime::start_model,
             runtime::stop_model,
+            runtime::resume_model,
             runtime::image::generate_image,
             runtime::image::stop_image,
             runtime::image::image_defaults,

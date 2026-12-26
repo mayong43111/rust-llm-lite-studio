@@ -21,6 +21,8 @@ const LOG_LIMIT: usize = 64 * 1024;
 #[derive(Default)]
 pub struct Runtime {
     child: Mutex<Option<(ModelProcess, StartOptions)>>,
+    suspended: Mutex<Option<StartOptions>>,
+    image_server: Mutex<Option<image::Server>>,
     image_request: Mutex<Option<String>>,
     image_log: Arc<Mutex<VecDeque<u8>>>,
     log_engine: Mutex<Option<Engine>>,
@@ -41,6 +43,13 @@ impl ModelProcess {
                 .map_err(|error| format!("检查模型进程失败：{error}")),
             Self::Strata(job, _) => Ok(job.try_wait()?.map(|code| code.to_string())),
         }
+    }
+}
+
+impl Runtime {
+    pub(crate) fn clear_suspended(&self) -> Result<(), String> {
+        *self.suspended.lock().map_err(|_| "暂停状态不可用")? = None;
+        Ok(())
     }
 }
 
@@ -463,7 +472,41 @@ pub fn runtime_log(runtime: State<'_, Runtime>, engine: Engine) -> Result<String
 pub fn stop_model(runtime: State<'_, Runtime>, backend: State<'_, Backend>) -> Result<(), String> {
     let transition = backend.transition()?;
     stop_owned(&runtime)?;
+    image::release_server(&runtime)?;
+    runtime.clear_suspended()?;
     transition.clear()
+}
+
+#[tauri::command]
+pub async fn resume_model(
+    runtime: State<'_, Runtime>,
+    backend: State<'_, Backend>,
+) -> Result<Connection, String> {
+    resume_managed(&runtime, &backend).await
+}
+
+async fn resume_managed(runtime: &Runtime, backend: &Backend) -> Result<Connection, String> {
+    let transition = backend.transition()?;
+    if transition.model_path()?.is_some() {
+        return Err("已有聊天模型连接，未恢复旧模型。".into());
+    }
+    let options = runtime
+        .suspended
+        .lock()
+        .map_err(|_| "暂停状态不可用")?
+        .clone()
+        .ok_or("没有待恢复的模型。")?;
+    let start = std::time::Instant::now();
+    let result = launch_managed(options, runtime, transition, true).await;
+    let status = match &result {
+        Ok(_) => "聊天模型已恢复".to_owned(),
+        Err(e) => format!("恢复失败：{e}"),
+    };
+    append_log(
+        &runtime.image_log,
+        format!("[Lite] {status} · {:.1}s\n", start.elapsed().as_secs_f32()).as_bytes(),
+    );
+    result
 }
 
 #[tauri::command]
@@ -480,13 +523,14 @@ async fn start_managed(
     runtime: &Runtime,
     backend: &Backend,
 ) -> Result<Connection, String> {
-    launch_managed(options, runtime, backend.transition()?).await
+    launch_managed(options, runtime, backend.transition()?, false).await
 }
 
 async fn launch_managed(
     options: StartOptions,
     runtime: &Runtime,
     transition: crate::backend::Transition<'_>,
+    resuming: bool,
 ) -> Result<Connection, String> {
     if !(512..=1_048_576).contains(&options.context)
         || (options.engine == Engine::Llama
@@ -509,7 +553,11 @@ async fn launch_managed(
     let (model, launch) = match options.engine {
         Engine::Strata => {
             let model = validate_file(&options.model_path, "strata")?;
-            let preset = strata::Preset::select(&model, options.context, &options.projector_path)?;
+            let mut preset =
+                strata::Preset::select(&model, options.context, &options.projector_path)?;
+            if resuming {
+                preset.reserve_image_memory()?;
+            }
             (model, Launch::Strata(preset))
         }
         Engine::Llama => {
@@ -518,6 +566,7 @@ async fn launch_managed(
             (model, Launch::Llama(command))
         }
     };
+    image::release_server(runtime)?;
     stop_owned(runtime)?;
     transition.clear()?;
     runtime.log.lock().map_err(|_| "模型日志不可用。")?.clear();
@@ -551,7 +600,9 @@ async fn launch_managed(
         180
     };
     *runtime.child.lock().map_err(|_| "模型进程状态不可用。")? = Some((child, options));
-    wait_for_model(runtime, transition, port, &model, attempts).await
+    let connection = wait_for_model(runtime, transition, port, &model, attempts).await?;
+    runtime.clear_suspended()?;
+    Ok(connection)
 }
 
 fn llama_command(

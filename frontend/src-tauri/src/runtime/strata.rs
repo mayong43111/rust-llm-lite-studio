@@ -212,6 +212,23 @@ impl Preset {
         Ok(preset)
     }
 
+    pub fn reserve_image_memory(&mut self) -> Result<(), String> {
+        let (total, _) = crate::hub::memory().map_err(|e| format!("读取内存失败：{e}"))?;
+        let args = self.config["args"]
+            .as_array_mut()
+            .ok_or("Strata 预设缺少参数。")?;
+        // Leave the PLE table on disk rather than locking another 10.7 GiB on small hosts.
+        if total <= 32 << 30
+            && !args
+                .iter()
+                .any(|v| v == "--ram-reserve-mib" || v == "--ram-budget-mib" || v == "--ple-io")
+        {
+            args.extend([json!("--ram-reserve-mib"), json!((total >> 21).to_string())]);
+            self.config["args_derived"] = self.config["args"].clone();
+        }
+        Ok(())
+    }
+
     pub fn spawn(mut self, port: u16) -> Result<(JobProcess, File, tempfile::TempPath), String> {
         self.config["host"] = json!("127.0.0.1");
         self.config["port"] = json!(port);

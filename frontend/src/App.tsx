@@ -39,7 +39,7 @@ import { ImageModelsPage } from './pages/ImageModelsPage'
 import { DismissibleAlert } from './DismissibleAlert'
 import { SettingsPage } from './pages/SettingsPage'
 import type { SettingsSection } from './pages/SettingsPage'
-import { agentChat, captureRegion, confirmChatAction, connectLocal, currentConnection, defaultEngine, desktopAvailable, expandBrowser, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
+import { agentChat, captureRegion, confirmChatAction, connectLocal, currentConnection, defaultEngine, desktopAvailable, expandBrowser, listModels, projectorForModel, registerModel, resolveAgentApproval, resumeModel, startModel, stopChat, stopModel } from './backend'
 import type { ChatInput, Connection, LocalModel } from './backend'
 import { defaultSettings, loadSettings, modelEngine, saveEngineProfile, SETTINGS_KEY, validateSettings } from './settings'
 import type { AppSettings } from './settings'
@@ -251,7 +251,9 @@ function App() {
   const refs = active?.attachments.length ? active.attachments : intent === '改图' && reference ? [reference] : []
   const previewKey = JSON.stringify([activeId, active?.text, intent, refs.map((ref) => ref.id)])
   const reviewing = drawing && useAgent && preview?.key === previewKey
-  const canSend = !connecting && (drawing ? !!active?.text.trim() : !!connection)
+  const suspended = !connection && !!activeSettings
+  const modelStatus = loadingModelPath ? '模型加载中' : connecting ? '处理中' : connection ? '模型已连接' : suspended ? '聊天模型已暂停' : '模型未连接'
+  const canSend = !connecting && (drawing ? !!active?.text.trim() : !!connection || suspended)
   const recent = drafts.filter((draft) => draft.text.trim() || draft.messages.length || draft.attachments.length).sort((a, b) => b.updatedAt - a.updatedAt)
   const title = active ? draftTitle(active) : '新对话'
   const loadingModelName = loadingModelPath && (models.find((model) => model.path === loadingModelPath)?.name ?? loadingModelPath.split(/[/\\]/).pop() ?? loadingModelPath)
@@ -360,7 +362,7 @@ function App() {
 
   function saveSettings(next: AppSettings): boolean {
     if (settingsInitial.error) return false
-    if (next.engine !== settings.engine && (connection || connecting || installingEngine || taskBusy || generationRef.current)) {
+    if (next.engine !== settings.engine && (connection || suspended || connecting || installingEngine || taskBusy || generationRef.current)) {
       setSettingsError('切换引擎前请先停止模型并结束当前任务。')
       return false
     }
@@ -420,7 +422,7 @@ function App() {
       try {
         const current = await currentConnection()
         setConnection(current)
-        if (current && current.port === connection?.port) setActiveSettings(activeSettings)
+        if (suspended || (current && current.port === connection?.port)) setActiveSettings(activeSettings)
         setConnectionError(String(error))
       } catch (statusError) { setConnectionError(`${String(error)}；无法读取连接状态：${String(statusError)}`) }
     }
@@ -437,6 +439,24 @@ function App() {
       setConnectionError('')
     } catch (error) { setConnectionError(String(error)) }
     finally { setConnecting(false) }
+  }
+
+  async function preloadChat() {
+    if (!suspended || connecting || generationRef.current || taskBusy) return
+    setConnecting(true)
+    setConnectionError('')
+    setLoadingModelPath(activeSettings.modelPath)
+    try {
+      const current = await resumeModel()
+      setConnection(current)
+      if (activeSettings.projectorPath && !current.vision) setConnectionError('聊天模型已恢复，但未启用图片支持。')
+      return current
+    } catch (error) {
+      setConnectionError(`恢复聊天模型失败：${String(error)}`)
+    } finally {
+      setLoadingModelPath(null)
+      setConnecting(false)
+    }
   }
 
   function updateText(text: string) {
@@ -543,10 +563,15 @@ function App() {
     if (!draft || !canSend || generationRef.current || addingImage || regionStarting || region?.state === 'picking' || (!draft.text.trim() && !draft.attachments.length)) return
     if (draft.libraryId && !libraries.some((item) => item.id === draft.libraryId)) { setChatError('此会话的知识库不可用，请检查资料或新建对话。'); return }
     const scope = browserVisible && !draft.libraryId ? region?.id : undefined
-    if (!drawing && draft.attachments.length && !connection?.vision) { setChatError('当前模型不支持图片，请启用匹配的视觉组件。'); return }
     if (intent === '改图' && !draft.attachments.length && !reference) { setChatError('请添加参考图，或在有图片的对话中改图。'); return }
     const planning = drawing && useAgent && approvedPrompt === undefined
-    if (planning && !connection) {
+    let service = connection
+    if (suspended && (planning || !drawing)) {
+      service = await preloadChat() ?? null
+      if (!service || activeIdRef.current !== draft.id || draftsRef.current.find((item) => item.id === draft.id) !== draft) return
+    }
+    if (!drawing && draft.attachments.length && !service?.vision) { setChatError('当前模型不支持图片，请启用匹配的视觉组件。'); return }
+    if (planning && !service) {
       if (window.confirm('Agent 需要连接聊天模型。确定前往模型管理，取消则直接使用原文绘图。')) {
         setPage('models')
         return
@@ -594,7 +619,6 @@ function App() {
           components: { model: settings.imageModel, encoder: settings.imageEncoder, vae: settings.imageVae, lora: settings.imageLora },
           size: Number(settings.imageSize), steps: Number(settings.imageSteps),
         }, (message) => { if (generationRef.current === request) setProgress(message) })
-        if (result.warning) setConnectionError(result.warning)
         if (!result.image) {
           updateAnswer((message) => ({ ...message, status: 'stopped' }))
           return
@@ -604,12 +628,12 @@ function App() {
         if (activeIdRef.current === draft.id) setReferenceId('')
         return
       }
-      if (!connection) throw new Error('模型未连接。')
+      if (!service) throw new Error('模型未连接。')
       const context = [...input.slice(draft.libraryId ? -2 : -100), { role: 'user' as const, content: question.content, attachments: question.attachments }]
       let remaining = 3
       const payload: ChatInput[] = []
       for (const item of context.slice().reverse()) {
-        const selected = connection.vision && remaining > 0 ? (item.attachments ?? []).slice(-remaining) : []
+        const selected = service.vision && remaining > 0 ? (item.attachments ?? []).slice(-remaining) : []
         remaining -= selected.length
         payload.unshift({ role: item.role, content: item.content, ...(selected.length ? { images: await Promise.all(selected.map((attachment) => readImage(attachment.id))) } : {}) })
       }
@@ -648,7 +672,6 @@ function App() {
         try {
           const current = await currentConnection()
           setConnection(current)
-          if (!current) setActiveSettings(null)
         } catch (error) { setConnectionError(`无法确认聊天模型状态：${String(error)}`) }
       }
       if (inserted) updateAnswer((message) => ({ ...message, steps: message.steps?.map((step) => step.status === 'pending' || step.status === 'running' ? { ...step, status: 'interrupted' } : step) }))
@@ -738,7 +761,8 @@ function App() {
     input.focus()
   }
 
-  function newChat(libraryId?: string) {
+  function newChat(libraryId?: string, preload = true) {
+    if (preload) void preloadChat()
     setPage('chat')
     if (libraryId) setBrowserOpen(false)
     setChatError('')
@@ -754,7 +778,7 @@ function App() {
   }
 
   function openStudio(id = '') {
-    if (active?.libraryId) newChat()
+    if (active?.libraryId) newChat(undefined, false)
     setBrowserOpen(false)
     setPage('image')
     setReferenceId(id)
@@ -796,7 +820,7 @@ function App() {
         <nav className="main-nav" id="sidebar-navigation" aria-label="工作空间">
           <div className="nav-group" role="group" aria-labelledby="workspace-heading">
             <div className="nav-heading" id="workspace-heading">工作空间</div>
-            <button className={`nav-item ${page === 'chat' && !browserOpen ? 'active' : ''}`} aria-label="对话" title={sidebarCollapsed ? '对话' : undefined} aria-current={page === 'chat' && !browserOpen ? 'page' : undefined} onClick={() => { setBrowserOpen(false); setPage('chat'); setImageMode('自动'); setReferenceId('') }}>
+            <button className={`nav-item ${page === 'chat' && !browserOpen ? 'active' : ''}`} aria-label="对话" title={sidebarCollapsed ? '对话' : undefined} aria-current={page === 'chat' && !browserOpen ? 'page' : undefined} onClick={() => { setBrowserOpen(false); setPage('chat'); setImageMode('自动'); setReferenceId(''); void preloadChat() }}>
               <MessageCircle size={18} /><span>对话</span>
             </button>
             {desktopAvailable && <button className={`nav-item ${studio ? 'active' : ''}`} aria-label="画图" title="画图" aria-current={studio ? 'page' : undefined} onClick={() => openStudio()}>
@@ -843,7 +867,7 @@ function App() {
                 className="history-select"
                 aria-current={draft.id === activeId ? 'true' : undefined}
                 title={draftTitle(draft)}
-                onClick={() => { if (draft.libraryId) setBrowserOpen(false); saveDrafts(drafts, draft.id); setPage('chat'); setImageMode('自动'); setReferenceId('') }}
+                onClick={() => { if (draft.libraryId) setBrowserOpen(false); saveDrafts(drafts, draft.id); setPage('chat'); setImageMode('自动'); setReferenceId(''); void preloadChat() }}
               >
                 {draft.libraryId ? <BookOpen size={15} /> : <MessageCircle size={15} />}
                 <span>{draftTitle(draft)}</span>
@@ -857,8 +881,8 @@ function App() {
 
         <div className="sidebar-bottom">
           {sidebarCollapsed
-            ? <button className={`collapsed-status ${connection ? 'connected' : ''}`} onClick={() => setPage('models')} aria-label={loadingModelPath ? '模型加载中，打开模型管理' : connecting ? '处理中，打开模型管理' : connection ? '模型已连接，打开模型管理' : '模型未连接，打开模型管理'} title={loadingModelPath ? '模型加载中' : connecting ? '处理中' : connection ? '模型已连接' : '模型未连接'}><span className="status-dot" /></button>
-            : <div className={`local-status ${connection ? 'connected' : ''}`}><span className="status-dot" />{loadingModelPath ? '模型加载中' : connecting ? '处理中' : connection ? '模型已连接' : '模型未连接'}<button onClick={() => setPage('models')}>{connection ? '管理' : '连接'}</button></div>}
+            ? <button className={`collapsed-status ${connection ? 'connected' : ''}`} onClick={() => setPage('models')} aria-label={`${modelStatus}，打开模型管理`} title={modelStatus}><span className="status-dot" /></button>
+            : <div className={`local-status ${connection ? 'connected' : ''}`}><span className="status-dot" />{modelStatus}<button onClick={() => setPage('models')}>{connection || suspended ? '管理' : '连接'}</button></div>}
         </div>
       </aside>
 
@@ -871,7 +895,7 @@ function App() {
             <button className="text-button clear-chat" disabled={!active || (!active.messages.length && !active.text && !active.attachments.length) || generation?.draftId === activeId || addingImage} onClick={() => deleteDraft(activeId, true)}>
               <Trash2 size={14} />清空会话
             </button>
-            {studio ? <button className="text-button" onClick={() => setPage('imageModels')}>{settings.imageSize} × {settings.imageSize} · {settings.imageSteps} 步 · 绘图模型</button> : <div className={`engine-status ${connection ? 'connected' : ''}`}><span className="engine-dot" />{loadingModelPath ? '模型加载中' : connecting ? '处理中' : connection ? '模型已连接' : '模型未连接'}</div>}
+            {studio ? <button className="text-button" onClick={() => setPage('imageModels')}>{settings.imageSize} × {settings.imageSize} · {settings.imageSteps} 步 · 绘图模型</button> : <div className={`engine-status ${connection ? 'connected' : ''}`}><span className="engine-dot" />{modelStatus}</div>}
           </div>
         </header>
 
@@ -948,13 +972,18 @@ function App() {
             <DismissibleAlert message={settingsError} onDismiss={() => setSettingsError('')} />
             <DismissibleAlert message={chatError} onDismiss={() => setChatError('')} />
             <DismissibleAlert message={connectionError} onDismiss={() => setConnectionError('')} />
+            {suspended && !connecting && <div className="generation-notice">
+              聊天模型已暂停，直接绘图无需恢复。
+              <button className="text-button" disabled={!!generation || taskBusy} onClick={() => void preloadChat()}>后台预加载</button>
+              <button className="text-button" disabled={!!generation || taskBusy} onClick={() => void stopRuntime()}>停止并释放</button>
+            </div>}
             {loadingModelPath && <div className="runtime-loading" role="status"><LoaderCircle className="loading-icon" size={15} /><span title={loadingModelPath}>正在加载模型：{loadingModelName}，请稍候…</span></div>}
             {generation && generation.draftId !== activeId && <div className="generation-notice">其他对话正在生成回复</div>}
             {generation?.draftId === activeId && progress && <div className="generation-notice" role="status">{progress}</div>}
             <div className="composer">
               {desktopAvailable && !active?.libraryId && !browserVisible && <div className="image-modes">
                 {(studio ? ['画图', '改图'] as const : ['自动', '聊天', '画图', '改图'] as const).map((mode) =>
-                  <button key={mode} className="text-button" aria-pressed={imageMode === mode} disabled={!!generation} onClick={() => { setImageMode(mode); setReferenceId('') }}>{mode}</button>)}
+                  <button key={mode} className="text-button" aria-pressed={imageMode === mode} disabled={!!generation} onClick={() => { setImageMode(mode); setReferenceId(''); if (mode === '聊天') void preloadChat() }}>{mode}</button>)}
                 {drawing && <>
                   <span>{active?.attachments.length ? '使用附件改图' : intent === '改图' ? reference ? `参考：${reference.name}` : '请添加参考图' : 'Qwen Image 2.1'}</span>
                   <span className="composer-divider" aria-hidden="true" />
@@ -1039,7 +1068,7 @@ function App() {
                 </div>
                 {generation
                   ? <button className="send-button stopping-button" disabled={stopping} aria-label="停止生成" title="停止生成" onClick={() => void stop()}><Square size={13} fill="currentColor" /></button>
-                  : <button className="send-button" disabled={reviewing || !canSend || addingImage || regionStarting || region?.state === 'picking' || (!active?.text.trim() && !active?.attachments.length)} aria-label={drawing ? useAgent ? '编写提示词' : intent : connection ? '发送' : '模型未连接，无法发送'} title={drawing ? useAgent ? '编写提示词' : intent : connection ? '发送' : '模型未连接'} onClick={() => void submit()}><ArrowUp size={16} /></button>}
+                  : <button className="send-button" disabled={reviewing || !canSend || addingImage || regionStarting || region?.state === 'picking' || (!active?.text.trim() && !active?.attachments.length)} aria-label={drawing ? useAgent ? '编写提示词' : intent : connection || suspended ? '发送' : '模型未连接，无法发送'} title={drawing ? useAgent ? '编写提示词' : intent : connection ? '发送' : suspended ? '恢复聊天模型并发送' : '模型未连接'} onClick={() => void submit()}><ArrowUp size={16} /></button>}
               </div>
             </div>
           </div>

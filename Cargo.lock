@@ -2072,6 +2072,7 @@ dependencies = [
  "base64 0.22.1",
  "encoding_rs",
  "futures-util",
+ "getrandom 0.3.4",
  "jiff",
  "markitdown-core",
  "quick-xml 0.42.0",

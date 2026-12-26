@@ -1,5 +1,6 @@
-use super::{Backend, JobProcess, Runtime, append_log, capture, launch_managed, stop_owned};
+use super::{Backend, JobProcess, Runtime, append_log, capture, stop_owned};
 use base64::{Engine, engine::general_purpose::STANDARD};
+use serde_json::{Value, json};
 use std::{
     fs,
     os::windows::process::CommandExt,
@@ -49,7 +50,7 @@ pub fn image_defaults() -> Result<(String, Vec<String>, bool), String> {
             .iter()
             .map(|(name, _, _)| name.replace('/', "\\"))
             .collect(),
-        root.join("sd-cli.exe").is_file(),
+        root.join("sd-server.exe").is_file() || root.join("sd-cli.exe").is_file(),
     ))
 }
 
@@ -104,10 +105,16 @@ fn needs_swap(vram: Option<u64>, ram: u64, weights: u64) -> bool {
 
 struct ImageJob {
     exe: PathBuf,
-    dir: tempfile::TempDir,
     args: String,
     weights: u64,
+    prompt: String,
+    images: Vec<String>,
+    lora: Option<String>,
+    steps: u32,
+    size: u32,
 }
+
+const OFFLOAD: &str = " --offload-to-cpu --max-vram -1";
 
 impl ImageJob {
     fn prepare(
@@ -127,7 +134,11 @@ impl ImageJob {
             return Err("请输入绘图指令，最多使用三张参考图，并检查尺寸和步数。".into());
         }
         let root = engine_dir()?;
-        let exe = root.join("sd-cli.exe");
+        let exe = if root.join("sd-server.exe").is_file() {
+            root.join("sd-server.exe")
+        } else {
+            root.join("sd-cli.exe")
+        };
         if !exe.is_file() {
             return Err(format!("请安装独立绘图引擎：{}", exe.display()));
         }
@@ -140,9 +151,7 @@ impl ImageJob {
         if !models.is_absolute() || models.to_string_lossy().contains(['"', '\0']) {
             return Err("绘图模型目录必须是本机绝对路径。".into());
         }
-        let mut args = format!(
-            "--prompt-file prompt.txt -o result.png --sampling-method euler --cfg-scale 6 --steps {steps} -W {size} -H {size} --mmap --vae-tiling"
-        );
+        let mut args = String::from("--mmap");
         let mut weights = 0;
         for ((flag, custom), (file, _, _)) in [
             ("--diffusion-model", components.model),
@@ -163,7 +172,7 @@ impl ImageJob {
         if prompt.to_ascii_lowercase().contains("<lora:") {
             return Err("请在绘图模型管理中选择一个 LoRA，不要在描述中添加 LoRA 标签。".into());
         }
-        let mut prompt = prompt.to_owned();
+        let mut lora = None;
         if !components.lora.trim().is_empty() {
             let (path, size) = component(PathBuf::from(components.lora.trim()))?;
             let name = path
@@ -181,13 +190,48 @@ impl ImageJob {
                 " --lora-model-dir \"{}\"",
                 path.parent().ok_or("LoRA 目录无效")?.display()
             ));
-            prompt.push_str(&format!(" <lora:{name}:1.0>"));
+            lora = Some(
+                path.file_name()
+                    .ok_or("LoRA 文件名无效")?
+                    .to_string_lossy()
+                    .into_owned(),
+            );
             weights += size;
         }
+        for image in &images {
+            let data = image
+                .strip_prefix("data:image/jpeg;base64,")
+                .or_else(|| image.strip_prefix("data:image/png;base64,"))
+                .ok_or("参考图格式错误。")?;
+            if data.is_empty() || data.len() > 8 * 1024 * 1024 || STANDARD.decode(data).is_err() {
+                return Err("参考图过大或损坏。".into());
+            }
+        }
+        Ok(Self {
+            exe,
+            args,
+            weights,
+            prompt: prompt.to_owned(),
+            images,
+            lora,
+            size,
+            steps,
+        })
+    }
+
+    async fn run_cli(mut self, runtime: &Runtime) -> Result<Option<String>, String> {
+        self.args.push_str(&format!(" --prompt-file prompt.txt -o result.png --sampling-method euler --cfg-scale 6 --steps {} -W {} -H {} --vae-tiling", self.steps, self.size, self.size));
+        if let Some(file) = self.lora {
+            let name = std::path::Path::new(&file)
+                .file_stem()
+                .ok_or("LoRA 文件名无效")?;
+            self.prompt
+                .push_str(&format!(" <lora:{}:1.0>", name.to_string_lossy()));
+        }
         let dir = tempfile::tempdir().map_err(|e| format!("创建绘图目录失败：{e}"))?;
-        fs::write(dir.path().join("prompt.txt"), prompt)
+        fs::write(dir.path().join("prompt.txt"), self.prompt)
             .map_err(|e| format!("写入提示词失败：{e}"))?;
-        for (i, image) in images.iter().enumerate() {
+        for (i, image) in self.images.iter().enumerate() {
             let (ext, data) = if let Some(data) = image.strip_prefix("data:image/jpeg;base64,") {
                 ("jpg", data)
             } else if let Some(data) = image.strip_prefix("data:image/png;base64,") {
@@ -200,33 +244,9 @@ impl ImageJob {
                 .map_err(|e| format!("参考图损坏：{e}"))?;
             let name = format!("ref{i}.{ext}");
             fs::write(dir.path().join(&name), bytes).map_err(|e| format!("写入参考图失败：{e}"))?;
-            args.push_str(&format!(" -r {name}"));
+            self.args.push_str(&format!(" -r {name}"));
         }
-        Ok(Self {
-            exe,
-            dir,
-            args,
-            weights,
-        })
-    }
-
-    async fn run(
-        mut self,
-        runtime: &Runtime,
-        progress: &Channel<String>,
-    ) -> Result<Option<String>, String> {
-        let free = free_vram();
-        if free.is_none_or(|v| v * MIB < self.weights + 2048 * MIB) {
-            self.args.push_str(" --offload-to-cpu --max-vram -1");
-            report(
-                runtime,
-                progress,
-                "Qwen Image 2.1 · 分批加载权重，显存与内存协同推理…",
-            );
-        } else {
-            report(runtime, progress, "Qwen Image 2.1 · 正在使用显卡绘图…");
-        }
-        let (job, output) = JobProcess::spawn(&self.exe, &self.args, self.dir.path())?;
+        let (job, output) = JobProcess::spawn(&self.exe, &self.args, dir.path())?;
         capture(output, runtime.image_log.clone());
         let code = loop {
             if runtime
@@ -243,7 +263,7 @@ impl ImageJob {
             }
             tokio::time::sleep(Duration::from_millis(250)).await;
         };
-        let result = fs::read(self.dir.path().join("result.png"));
+        let result = fs::read(dir.path().join("result.png"));
         if code != 0 || result.is_err() {
             let mut log = runtime.image_log.lock().map_err(|_| "绘图日志不可用")?;
             let text = String::from_utf8_lossy(log.make_contiguous());
@@ -253,6 +273,7 @@ impl ImageJob {
                 tail.into_iter().rev().collect::<Vec<_>>().join("\n")
             ));
         }
+
         let bytes = result.map_err(|e| e.to_string())?;
         if !bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
             return Err("绘图引擎未输出有效 PNG。".into());
@@ -264,6 +285,215 @@ impl ImageJob {
     }
 }
 
+pub(super) struct Server {
+    process: JobProcess,
+    _dir: tempfile::TempDir,
+    args: String,
+    url: String,
+    key: String,
+    client: reqwest::Client,
+}
+
+pub(super) fn release_server(runtime: &Runtime) -> Result<(), String> {
+    if let Some(server) = runtime
+        .image_server
+        .lock()
+        .map_err(|_| "绘图服务状态不可用")?
+        .take()
+    {
+        server.process.stop()?;
+        append_log(&runtime.image_log, b"[Lite] sd-server stopped\n");
+    }
+    Ok(())
+}
+
+impl Server {
+    fn launch(job: &ImageJob, runtime: &Runtime, offload: bool) -> Result<Self, String> {
+        let dir = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let mut secret = [0u8; 32];
+        getrandom::fill(&mut secret).map_err(|e| format!("无法初始化绘图服务：{e}"))?;
+        let key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(secret);
+        fs::write(dir.path().join("api-key"), &key).map_err(|e| e.to_string())?;
+        let addr = std::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .and_then(|listener| listener.local_addr())
+            .map_err(|e| e.to_string())?;
+        let args = format!(
+            "{}{} --listen-ip 127.0.0.1 --listen-port {} --api-key-file api-key --no-media-view --completed-ttl-seconds 30 --weight-residency-ttl 300",
+            job.args,
+            if offload { OFFLOAD } else { "" },
+            addr.port()
+        );
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|e| e.to_string())?;
+        let (process, output) = JobProcess::spawn(&job.exe, &args, dir.path())?;
+        capture(output, runtime.image_log.clone());
+        Ok(Self {
+            process,
+            _dir: dir,
+            args: job.args.clone(),
+            url: format!("http://{addr}/sdcpp/v1"),
+            key,
+            client,
+        })
+    }
+
+    async fn generate(&self, job: &ImageJob, runtime: &Runtime) -> Result<String, String> {
+        let start = Instant::now();
+        loop {
+            if let Some(code) = self.process.try_wait()? {
+                return Err(format!("绘图服务已退出（{code}），请查看绘图日志。"));
+            }
+            match self
+                .client
+                .get(format!("{}/capabilities", self.url))
+                .bearer_auth(&self.key)
+                .send()
+                .await
+            {
+                Ok(response) if response.status().is_success() => break,
+                Ok(response) if response.status().as_u16() == 503 => (),
+                Ok(response) => {
+                    return Err(format!("绘图服务不可用：{}", response.status()));
+                }
+                Err(e) if e.is_connect() => (),
+                Err(e) => return Err(format!("连接绘图服务失败：{e}")),
+            }
+            if start.elapsed() > Duration::from_secs(90) {
+                return Err("绘图服务启动超时。".into());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        let mut body = json!({
+            "prompt": job.prompt, "ref_images": job.images, "width": job.size, "height": job.size,
+            "seed": -1, "output_format": "png", "vae_tiling_params":{"enabled":true},
+            "sample_params":{"sample_method":"euler","sample_steps":job.steps,"guidance":{"txt_cfg":6.0}}
+        });
+        if let Some(file) = &job.lora {
+            body["lora"] = json!([{"path":file,"multiplier":1.0}]);
+        }
+        let response = self
+            .client
+            .post(format!("{}/img_gen", self.url))
+            .bearer_auth(&self.key)
+            .json(&body)
+            .send()
+            .await
+            .map_err(|e| format!("提交绘图失败：{e}"))?;
+        let status = response.status();
+        let data: Value = response
+            .json()
+            .await
+            .map_err(|e| format!("绘图任务响应无效：{e}"))?;
+        if !status.is_success() {
+            return Err(format!("绘图任务被拒绝：{status} {}", data["error"]));
+        }
+        let id = data["id"]
+            .as_str()
+            .filter(|id| {
+                !id.is_empty()
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+            })
+            .ok_or("绘图服务未返回有效任务编号")?;
+        let url = format!("{}/jobs/{id}", self.url);
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let state: Value = self
+                .client
+                .get(&url)
+                .bearer_auth(&self.key)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| format!("读取绘图进度失败：{e}"))?
+                .json()
+                .await
+                .map_err(|e| format!("绘图响应无效：{e}"))?;
+            match state["status"].as_str() {
+                Some("queued" | "generating" | "running") => continue,
+                Some("completed") => {
+                    let data = state["result"]["images"][0]["b64_json"]
+                        .as_str()
+                        .filter(|s| s.starts_with("iVBORw0KGgo"))
+                        .ok_or("绘图服务未返回 PNG 图片")?;
+                    return Ok(format!("data:image/png;base64,{data}"));
+                }
+                _ => {
+                    let error = format!("绘图任务 {}：{}", state["status"], state["error"]);
+                    append_log(&runtime.image_log, error.as_bytes());
+                    return Err(error);
+                }
+            }
+        }
+    }
+}
+
+async fn run(
+    mut job: ImageJob,
+    runtime: &Runtime,
+    progress: &Channel<String>,
+    cached: Option<Server>,
+    offload: bool,
+) -> Result<Option<String>, String> {
+    if offload && cached.is_none() {
+        report(
+            runtime,
+            progress,
+            "Qwen Image 2.1 · 分批加载权重，显存与内存协同推理…",
+        );
+    }
+    if job.exe.ends_with("sd-cli.exe") {
+        if offload {
+            job.args.push_str(OFFLOAD);
+        }
+        return job.run_cli(runtime).await;
+    }
+    let server = match cached {
+        Some(server) => {
+            report(runtime, progress, "复用常驻绘图服务…");
+            server
+        }
+        None => {
+            report(runtime, progress, "启动本地绘图服务…");
+            Server::launch(&job, runtime, offload)?
+        }
+    };
+    let cancelled = async {
+        loop {
+            if runtime
+                .image_request
+                .lock()
+                .map_err(|_| "绘图状态不可用")?
+                .is_none()
+            {
+                return Ok::<_, String>(());
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    };
+    let result = tokio::select! {
+        stopped = cancelled => { stopped?; None },
+        result = server.generate(&job, runtime) => Some(result),
+    };
+    match result {
+        Some(Ok(data)) => {
+            *runtime
+                .image_server
+                .lock()
+                .map_err(|_| "绘图服务状态不可用")? = Some(server);
+            Ok(Some(data))
+        }
+        other => {
+            server.process.stop()?;
+            other.transpose()
+        }
+    }
+}
 #[tauri::command]
 pub fn stop_image(runtime: State<'_, Runtime>, request_id: String) -> Result<bool, String> {
     let mut request = runtime.image_request.lock().map_err(|_| "绘图状态不可用")?;
@@ -285,7 +515,6 @@ pub struct ImageOptions {
 #[derive(serde::Serialize)]
 pub struct ImageResult {
     image: Option<String>,
-    warning: Option<String>,
     timing: String,
 }
 
@@ -299,14 +528,13 @@ pub async fn generate_image(
     let result = render(options, progress, &runtime, &backend).await;
     let status = match &result {
         Ok(done) => format!(
-            "{} · {} {}",
+            "{} · {}",
             if done.image.is_some() {
                 "绘图完成"
             } else {
                 "已取消"
             },
-            done.timing,
-            done.warning.as_deref().unwrap_or("")
+            done.timing
         ),
         Err(error) => format!("绘图失败：{error}"),
     };
@@ -343,8 +571,21 @@ async fn render(
         options.steps,
         options.size,
     )?;
+    let mut cached = runtime
+        .image_server
+        .lock()
+        .map_err(|_| "绘图服务状态不可用")?
+        .take();
+    if let Some(server) = &cached
+        && (server.args != job.args
+            || job.exe.ends_with("sd-cli.exe")
+            || server.process.try_wait()?.is_some())
+        && let Some(old) = cached.take()
+    {
+        old.process.stop()?;
+    }
     let (_, ram) = crate::hub::memory().map_err(|e| format!("读取内存失败：{e}"))?;
-    let mut resume = None;
+    let mut swapped = false;
     let started = Instant::now();
     let vram = free_vram();
     let gpu = vram
@@ -359,7 +600,8 @@ async fn render(
         )
         .as_bytes(),
     );
-    if transition.model_path()?.is_some() && needs_swap(vram, ram, job.weights) {
+    if cached.is_none() && transition.model_path()?.is_some() && needs_swap(vram, ram, job.weights)
+    {
         let options = runtime
             .child
             .lock()
@@ -370,41 +612,28 @@ async fn render(
         report(runtime, &progress, "正在释放聊天模型占用的显存和内存…");
         stop_owned(runtime)?;
         transition.clear()?;
-        resume = Some(options);
+        *runtime.suspended.lock().map_err(|_| "暂停状态不可用")? = Some(options);
+        swapped = true;
     }
+    let free = if swapped { free_vram() } else { vram };
+    let offload = free.is_none_or(|v| v * MIB < job.weights + 2048 * MIB);
     *runtime.image_request.lock().map_err(|_| "绘图状态不可用")? = Some(options.request_id);
     let released = started.elapsed();
-    let result = job.run(runtime, &progress).await;
+    let result = run(job, runtime, &progress, cached, offload).await;
     let rendered = started.elapsed();
-    let swapped = resume.is_some();
     *runtime.image_request.lock().map_err(|_| "绘图状态不可用")? = None;
-    let mut warning = None;
-    if let Some(options) = resume {
-        report(runtime, &progress, "正在恢复原聊天模型和视觉组件…");
-        if let Err(error) = launch_managed(options, runtime, transition).await {
-            warning = Some(format!("恢复聊天模型失败：{error}"));
-        }
-    }
-    match result {
-        Ok(image) => Ok(ImageResult {
-            image,
-            warning,
-            timing: if swapped {
-                format!(
-                    "释放 {:.1}s · 绘图 {:.1}s · 恢复 {:.1}s",
-                    released.as_secs_f32(),
-                    (rendered - released).as_secs_f32(),
-                    (started.elapsed() - rendered).as_secs_f32()
-                )
-            } else {
-                format!("绘图 {:.1}s", rendered.as_secs_f32())
-            },
-        }),
-        Err(error) => Err(match warning {
-            Some(w) => format!("{error}；{w}"),
-            None => error,
-        }),
-    }
+    Ok(ImageResult {
+        image: result?,
+        timing: if swapped {
+            format!(
+                "释放 {:.1}s · 绘图 {:.1}s",
+                released.as_secs_f32(),
+                (rendered - released).as_secs_f32(),
+            )
+        } else {
+            format!("绘图 {:.1}s", rendered.as_secs_f32())
+        },
+    })
 }
 
 #[cfg(test)]
@@ -466,9 +695,15 @@ mod tests {
         .await
         .unwrap();
         eprintln!("{}", result.timing);
-        assert!(result.warning.is_none(), "{:?}", result.warning);
-        let log = runtime.image_log.lock().unwrap().make_contiguous().to_vec();
-        assert!(String::from_utf8_lossy(&log).contains("save result image"));
+        assert!(
+            runtime.suspended.lock().unwrap().is_some()
+                || backend
+                    .transition()
+                    .unwrap()
+                    .model_path()
+                    .unwrap()
+                    .is_some()
+        );
         let image = result.image.unwrap();
         let bytes = STANDARD
             .decode(image.strip_prefix("data:image/png;base64,").unwrap())
@@ -476,6 +711,55 @@ mod tests {
         assert_eq!(&bytes[16..24], &[0, 0, 2, 0, 0, 0, 2, 0]);
         if let Ok(output) = std::env::var("LITE_TEST_IMAGE_OUTPUT") {
             fs::write(output, bytes).unwrap();
+        }
+        if runtime.image_server.lock().unwrap().is_some() {
+            let edited = render(
+                ImageOptions {
+                    request_id: "test-edit".into(),
+                    directory: String::new(),
+                    components: Components::default(),
+                    prompt: "Change the sky to orange sunset, preserve the lake".into(),
+                    images: vec![image],
+                    steps: 4,
+                    size: 512,
+                },
+                Channel::new(|_| Ok(())),
+                &runtime,
+                &backend,
+            )
+            .await
+            .unwrap();
+            eprintln!("Edit: {}", edited.timing);
+            assert!(edited.image.is_some());
+            let log = runtime.image_log.lock().unwrap().make_contiguous().to_vec();
+            assert!(String::from_utf8_lossy(&log).contains("复用常驻绘图服务"));
+        }
+        if backend
+            .transition()
+            .unwrap()
+            .model_path()
+            .unwrap()
+            .is_none()
+        {
+            let start = Instant::now();
+            let resumed = super::super::resume_managed(&runtime, &backend)
+                .await
+                .unwrap();
+            eprintln!("Resumed: {:?}", start.elapsed());
+            if std::env::var_os("LITE_TEST_VISION").is_some() {
+                assert!(resumed.vision);
+            }
+            let prompt = crate::backend::agent::write_image_prompt(
+                &backend,
+                "test-resumed",
+                "蓝天白云",
+                &[],
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            eprintln!("Resumed agent: {:?} {prompt}", start.elapsed());
+            assert!(!prompt.is_empty());
         }
         let current = backend.transition().unwrap().model_path().unwrap().unwrap();
         assert_eq!(fs::canonicalize(current).unwrap(), model);
