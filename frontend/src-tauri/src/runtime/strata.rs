@@ -187,6 +187,15 @@ mod tests {
         assert_eq!(bound.config["args"][1], json!(downloaded));
         assert_eq!(bound.config["args"][3], json!(sidecar));
         assert_eq!(bound.config["args_derived"], bound.config["args"]);
+        let abliterated = dir.path().join("Qwen4-35B-A3B-Compact-abliterated.strata");
+        fs::write(&abliterated, b"STRATA\0").unwrap();
+        let bound = read_preset(config.clone(), 8192)
+            .unwrap()
+            .unwrap()
+            .bind(&abliterated)
+            .unwrap();
+        assert_eq!(bound.config["args"][1], json!(abliterated));
+        assert_eq!(bound.config["args"][3], json!(sidecar));
         assert_eq!(fs::read_to_string(&config).unwrap(), data.to_string());
         assert!(read_preset(config, 4096).is_err());
     }

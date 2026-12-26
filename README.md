@@ -15,9 +15,9 @@
 
 ### Strata
 
-支持本机 Strata q4-lite 的 Qwen4-35B-A3B Compact、Balanced、Ultra 权重。先安装可信的 Strata 运行环境和分词器，准备 `%LOCALAPPDATA%\Strata\launch` 下的 `compact-4k.json` 或 `compact-8k.json`，在「设置 → 推理与引擎」选择对应的 4096 或 8192 上下文预设。应用使用预设的副本启动所选模型，不修改原配置。不同版本的内存、显存要求不同。
+支持本机 Strata q4-lite 的 Qwen4-35B-A3B Compact、Balanced、Ultra 权重，以及 Compact-abliterated 权重。先安装可信的 Strata 运行环境和分词器，准备 `%LOCALAPPDATA%\Strata\launch` 下的 `compact-4k.json` 或 `compact-8k.json`，在「设置 → 推理与引擎」选择对应的 4096 或 8192 上下文预设。应用使用预设的副本启动所选模型，不修改原配置。不同版本的内存、显存要求不同。
 
-在「发现模型」中搜索 `Qwen4` 或输入 `strata-engine/Qwen4-35B-A3B-Strata`。下载包含主权重和同目录 PLE 组件（优先 Q4，其次 Q8_0），不含运行环境和分词器。MTP、Vision、PLE 和未适配的 v3 文件不会当成独立主模型。也可添加本地 `.strata` 文件，配套 PLE 请放在同目录或使用原预设指定的组件。点击「使用」由应用离线启动，无需手动填写端口；停止、切换模型或退出时一并结束子进程。
+在「发现模型」中搜索 `Qwen4` 或输入 `strata-engine/Qwen4-35B-A3B-Strata`；Compact-abliterated 可输入 `SC117/Qwen4-35B-A3B-abliterated-Strata`。下载包含主权重和同目录 PLE 组件（优先 Q4，其次 Q8_0），不含运行环境和分词器。MTP、Vision、PLE 和未适配的 v3 文件不会当成独立主模型。也可添加本地 `.strata` 文件，配套 PLE 请放在同目录或使用原预设指定的组件。点击「使用」由应用离线启动，无需手动填写端口；停止、切换模型或退出时一并结束子进程。
 
 ### llama-server
 

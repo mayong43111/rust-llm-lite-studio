@@ -247,7 +247,7 @@ export function ModelsPage({ hidden, onNetwork, onEngine, onInstalling, connecti
               </div>
               <div className="search-field"><Search size={17} /><input value={query} onChange={(event) => setQuery(event.target.value)} aria-label="搜索模型" placeholder="搜索模型名称或输入仓库地址" onKeyDown={(event) => { if (event.key === 'Enter' && !event.nativeEvent.isComposing && query.trim()) void search() }} /><button className="primary-button" disabled={!desktop || catalogBusy || !query.trim()} onClick={() => void search()}>{catalogBusy ? '搜索中…' : '搜索'}</button></div>
             </section>
-            {strata && <p className="settings-note">支持 Qwen4-35B-A3B 的 Compact、Balanced、Ultra。下载包含主模型和同目录 PLE 组件（优先 Q4），不含引擎和分词器。运行需本机 Strata q4-lite 预设。</p>}
+            {strata && <p className="settings-note">支持 Qwen4-35B-A3B 的 Compact、Balanced、Ultra 和 Compact-abliterated。下载包含主模型和同目录 PLE 组件（优先 Q4），不含引擎和分词器。运行需本机 Strata q4-lite 预设。</p>}
             {!catalogBusy && !catalogStatus && !repo && !results.length && <details className="recommendations" open>
               <summary><span>推荐模型</span><ChevronDown size={16} /></summary>
               <div className="model-list">{recommendations[settings.engine].map((model) => <article className="model-card" key={model.name}>

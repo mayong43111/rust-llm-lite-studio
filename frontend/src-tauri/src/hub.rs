@@ -948,6 +948,7 @@ mod tests {
         let file = |name: &str| json!({"Path":name,"Size":100,"Sha256":"a".repeat(64)});
         let rows = [
             file("Qwen4-35B-A3B-Compact.strata"),
+            file("Qwen4-35B-A3B-Compact-abliterated.strata"),
             file("Qwen4-35B-A3B-MTP.strata"),
             file("Qwen4-35B-A3B-Vision.strata"),
             file("other/Qwen4-35B-A3B-Ultra.strata"),
@@ -968,9 +969,13 @@ mod tests {
         assert_eq!(llama.variants.len(), 1);
         assert_eq!(llama.variants[0][0].name, "local.gguf");
         let repo = parse(Engine::Strata)?;
-        assert_eq!(repo.variants.len(), 1);
-        assert_eq!(repo.variants[0][0].name, "Qwen4-35B-A3B-Compact.strata");
-        assert_eq!(repo.variants[0][1].name, PLE_Q4);
+        assert_eq!(repo.variants.len(), 2);
+        assert!(repo.variants.iter().any(|files| {
+            files[0].name == "Qwen4-35B-A3B-Compact-abliterated.strata" && files[1].name == PLE_Q4
+        }));
+        assert!(repo.variants.iter().any(|files| {
+            files[0].name == "Qwen4-35B-A3B-Compact.strata" && files[1].name == PLE_Q4
+        }));
         let temp = tempfile::tempdir()?;
         let mut plan = Plan {
             provider: repo.provider,
