@@ -99,6 +99,7 @@ fn main() {
         .manage(backend::Backend::default())
         .manage(runtime::Runtime::default())
         .manage(catalog::Downloads::default())
+        .manage(catalog::ImageDownload::default())
         .invoke_handler(tauri::generate_handler![
             confirm_chat_action,
             backend::agent::knowledge::knowledge_list,
@@ -126,6 +127,7 @@ fn main() {
             backend::current_connection,
             backend::stop_chat,
             backend::agent::agent_chat,
+            backend::agent::image_prompt,
             backend::agent::resolve_agent_approval,
             runtime::default_engine,
             runtime::choose_file,
@@ -136,6 +138,12 @@ fn main() {
             runtime::runtime_log,
             runtime::start_model,
             runtime::stop_model,
+            runtime::image::generate_image,
+            runtime::image::stop_image,
+            runtime::image::image_defaults,
+            runtime::image::image_log,
+            catalog::download_image_bundle,
+            catalog::pause_image_download,
             catalog::discover_models,
             catalog::test_model_routes,
             catalog::download_engine,

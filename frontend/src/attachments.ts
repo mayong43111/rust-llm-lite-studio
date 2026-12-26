@@ -28,7 +28,7 @@ async function transaction<T>(mode: IDBTransactionMode, operation: (store: IDBOb
 
 export async function readImage(id: string): Promise<string> {
   const result: unknown = await transaction('readonly', (store) => store.get(id))
-  if (typeof result !== 'string' || !result.startsWith('data:image/jpeg;base64,')) {
+  if (typeof result !== 'string' || !/^data:image\/(jpeg|png);base64,/.test(result)) {
     throw new Error('本地图片附件不存在或已损坏。')
   }
   return result
@@ -60,6 +60,10 @@ export async function addImage(blob: Blob, name: string): Promise<Attachment> {
     data = canvas.toDataURL('image/jpeg', 0.82)
     if (data.length > MAX_ENCODED || !data.startsWith('data:image/jpeg;base64,')) throw new Error('处理后的图片过大，请先压缩。')
   } finally { image.close() }
+  return storeImage(data, name)
+}
+
+export async function storeImage(data: string, name: string): Promise<Attachment> {
   const attachment = { id: crypto.randomUUID(), name }
   await transaction('readwrite', (store) => store.put(data, attachment.id))
   return attachment

@@ -145,6 +145,14 @@
 .markdown-table th { background: var(--soft); }
 .message-images, .composer-attachments { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 8px; }
 .message-images img { max-width: 180px; max-height: 130px; border-radius: 8px; object-fit: cover; }
+.assistant .message-images img { max-width: min(100%, 512px); max-height: 512px; }
+.image-modes { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; overflow-x: auto; white-space: nowrap; font-size: 12px; color: var(--subtle); }
+.image-modes > * { flex-shrink: 0; }
+.image-modes button { padding: 4px 8px; border-radius: 6px; }
+.image-modes button[aria-pressed="true"] { background: var(--soft); color: var(--accent); }
+.image-modes span:first-of-type { max-width: 180px; overflow: hidden; text-overflow: ellipsis; }
+.prompt-review { padding: 10px; margin-bottom: 8px; background: var(--soft); border-radius: 8px; font-size: 13px; }
+.composer .prompt-review textarea { display: block; width: 100%; margin: 6px 0; min-height: 96px; overflow-y: auto; }
 .composer-attachments { padding: 10px 12px 0; }
 .attachment-preview { position: relative; width: 54px; height: 54px; }
 .attachment-preview img { width: 100%; height: 100%; border-radius: 6px; object-fit: cover; }

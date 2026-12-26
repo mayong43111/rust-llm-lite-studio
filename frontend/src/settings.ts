@@ -14,6 +14,8 @@ export type AppSettings = {
   proxyMode: '全部直连' | '仅元数据' | '全部使用代理' | '自动尝试';
   route: '自动选择' | '仅官方' | '仅镜像' | '仅自定义';
   browserReadChars: string;
+  imageDirectory: string; imageSteps: string; imageSize: string;
+  imageModel: string; imageEncoder: string; imageVae: string; imageLora: string;
   enginePath: string; modelPath: string; projectorPath: string; modelDirectory: string;
 }
 
@@ -22,6 +24,8 @@ export const defaultSettings: AppSettings = {
   temperature: '0', topP: '0.95', maxTokens: '512', context: '4096', threads: '4', layers: '0',
   backend: 'CPU', modelProxy: '', mirrors: '', proxyMode: '全部直连', route: '自动选择',
   browserReadChars: '800',
+  imageDirectory: '', imageSteps: '24', imageSize: '512',
+  imageModel: '', imageEncoder: '', imageVae: '', imageLora: '',
   enginePath: '', modelPath: '', projectorPath: '', modelDirectory: '',
 }
 
@@ -56,7 +60,7 @@ export function loadSettings(): AppSettings {
   const settings = { ...defaultSettings }
   for (const key of Object.keys(defaultSettings)) {
     const item: unknown = Reflect.get(value, key)
-    if ((key === 'browserReadChars' || key === 'engine') && item === undefined) continue
+    if ((key === 'browserReadChars' || key === 'engine' || key.startsWith('image')) && item === undefined) continue
     if (typeof item !== 'string') throw new Error('设置格式无效')
     Reflect.set(settings, key, item)
   }
@@ -76,12 +80,14 @@ export function loadSettings(): AppSettings {
 }
 
 export function validateSettings(settings: AppSettings): string | null {
+  if (Number(settings.imageSize) % 32 !== 0) return '画图边长必须是 32 的倍数。'
   if (settings.engine === 'Strata' && !['4096', '8192'].includes(settings.context)) return 'Strata 需要选择 4096 或 8192 上下文预设。'
   const fields: [string, string, number, number, boolean][] = [
     ['温度', settings.temperature, 0, 2, false], ['Top P', settings.topP, 0.01, 1, false],
     ['回复上限', settings.maxTokens, 1, 65536, true], ['上下文', settings.context, 512, 1048576, true],
     ['CPU 线程', settings.threads, 1, 256, true], ['GPU 层数', settings.layers, 0, 999, true],
     ['网页正文分段字数', settings.browserReadChars, 800, 10000, true],
+    ['画图步数', settings.imageSteps, 1, 60, true], ['画图边长', settings.imageSize, 256, 1024, true],
   ]
   for (const [label, value, min, max, integer] of fields) {
     const number = Number(value)

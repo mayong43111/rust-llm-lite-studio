@@ -11,6 +11,7 @@ import {
   Compass,
   Globe,
   History,
+  ImageIcon,
   Lightbulb,
   LoaderCircle,
   MessageCircle,
@@ -34,6 +35,7 @@ import { knowledgeChat, type Evidence, type Library } from './backend'
 import { BrowserPane } from './BrowserPane'
 import { browserRegion, navigateBrowser, type ListContext, type RegionStatus } from './backend'
 import { ModelsPage } from './pages/ModelsPage'
+import { ImageModelsPage } from './pages/ImageModelsPage'
 import { DismissibleAlert } from './DismissibleAlert'
 import { SettingsPage } from './pages/SettingsPage'
 import type { SettingsSection } from './pages/SettingsPage'
@@ -41,7 +43,8 @@ import { agentChat, captureRegion, confirmChatAction, connectLocal, currentConne
 import type { ChatInput, Connection, LocalModel } from './backend'
 import { defaultSettings, loadSettings, modelEngine, saveEngineProfile, SETTINGS_KEY, validateSettings } from './settings'
 import type { AppSettings } from './settings'
-import { addImage, captureScreen, deleteImages, readImage } from './attachments'
+import { addImage, captureScreen, deleteImages, readImage, storeImage } from './attachments'
+import { generateImage, imageIntent, imagePrompt, stopImage, type ImageMode } from './image'
 import { displayPath, isStrata, samePath } from './paths'
 import type { Attachment } from './attachments'
 import './App.css'
@@ -62,6 +65,7 @@ type ChatMessage = {
   content: string
   status: 'complete' | 'streaming' | 'error' | 'stopped'
   error?: string
+  imagePrompt?: string
   attachments?: Attachment[]
   steps?: AgentStep[]
   sources?: Evidence[]
@@ -72,7 +76,7 @@ type ChatMessage = {
 }
 
 type AgentStep = { id: string; kind: 'command' | 'search' | 'browser'; details: string; status: 'pending' | 'running' | 'completed' | 'failed' | 'rejected' | 'interrupted'; result?: string; error?: string }
-type Generation = { id: string; draftId: string; answerId: string }
+type Generation = { id: string; draftId: string; answerId: string; image: boolean }
 
 type StoredDrafts = {
   drafts: Draft[]
@@ -81,7 +85,7 @@ type StoredDrafts = {
 }
 
 const STORAGE_KEY = 'lite-assistant.drafts.v1'
-type Page = 'chat' | 'daily' | 'knowledge' | 'models' | 'console' | 'settings'
+type Page = 'chat' | 'image' | 'imageModels' | 'daily' | 'knowledge' | 'models' | 'console' | 'settings'
 
 function createDraft(): Draft {
   return { id: crypto.randomUUID(), text: '', updatedAt: Date.now(), messages: [], attachments: [] }
@@ -99,6 +103,7 @@ function validMessage(message: unknown): message is ChatMessage {
     'content' in message && typeof message.content === 'string' &&
     'status' in message && ['complete', 'streaming', 'error', 'stopped'].includes(String(message.status)) &&
     (!('error' in message) || typeof message.error === 'string') &&
+    (!('imagePrompt' in message) || typeof message.imagePrompt === 'string') &&
     (!('completedAt' in message) || typeof message.completedAt === 'number') &&
     (!('elapsedMs' in message) || typeof message.elapsedMs === 'number') &&
     (!('tokens' in message) || message.tokens === null || typeof message.tokens === 'number') &&
@@ -215,6 +220,10 @@ function App() {
   const taskBusy = dailyBusy || wikiBusy
   const [reportUrl, setReportUrl] = useState('')
   const [progress, setProgress] = useState('')
+  const [imageMode, setImageMode] = useState<ImageMode>('自动')
+  const [referenceId, setReferenceId] = useState('')
+  const [useAgent, setUseAgent] = useState(true)
+  const [preview, setPreview] = useState<{ key: string; text: string } | null>(null)
   const [allowAll, setAllowAll] = useState(false)
   const allowedDraft = useRef<string | null>(null)
   const [approvalBusy, setApprovalBusy] = useState<string | null>(null)
@@ -233,6 +242,16 @@ function App() {
   const [modelRevision, setModelRevision] = useState(0)
   const [installingEngine, setInstallingEngine] = useState(false)
   const active = drafts.find((draft) => draft.id === activeId)
+  const studio = page === 'image'
+  const historyImages = active?.messages.flatMap((message) => message.attachments ?? []) ?? []
+  const reference = historyImages.find((item) => item.id === referenceId) ?? historyImages.at(-1)
+  const intent = desktopAvailable && !active?.libraryId && !browserVisible
+    ? imageIntent(imageMode, active?.text ?? '', !!active?.attachments.length, !!reference) : '聊天'
+  const drawing = intent !== '聊天'
+  const refs = active?.attachments.length ? active.attachments : intent === '改图' && reference ? [reference] : []
+  const previewKey = JSON.stringify([activeId, active?.text, intent, refs.map((ref) => ref.id)])
+  const reviewing = drawing && useAgent && preview?.key === previewKey
+  const canSend = !connecting && (drawing ? !!active?.text.trim() : !!connection)
   const recent = drafts.filter((draft) => draft.text.trim() || draft.messages.length || draft.attachments.length).sort((a, b) => b.updatedAt - a.updatedAt)
   const title = active ? draftTitle(active) : '新对话'
   const loadingModelName = loadingModelPath && (models.find((model) => model.path === loadingModelPath)?.name ?? loadingModelPath.split(/[/\\]/).pop() ?? loadingModelPath)
@@ -314,7 +333,12 @@ function App() {
   }
 
   function saveDrafts(nextDrafts: Draft[], nextActiveId: string) {
-    if (nextActiveId !== activeIdRef.current) setApprovalMode(false)
+    if (nextActiveId !== activeIdRef.current) {
+      setApprovalMode(false)
+      setReferenceId('')
+      setPreview(null)
+      setImageMode(studio ? '画图' : '自动')
+    }
     draftsRef.current = nextDrafts
     activeIdRef.current = nextActiveId
     setDrafts(nextDrafts)
@@ -513,24 +537,34 @@ function App() {
     lastList.current = null
   }, [])
 
-  async function submit() {
+  async function submit(approvedPrompt?: string) {
     if (taskBusy) { setChatError(wikiBusy ? '正在整理 Wiki，请等待完成或停止整理。' : '日报正在生成，请先等待完成或停止日报。'); return }
     const draft = draftsRef.current.find((item) => item.id === activeIdRef.current)
-    if (!draft || !connection || generationRef.current || addingImage || regionStarting || region?.state === 'picking' || (!draft.text.trim() && !draft.attachments.length)) return
+    if (!draft || !canSend || generationRef.current || addingImage || regionStarting || region?.state === 'picking' || (!draft.text.trim() && !draft.attachments.length)) return
     if (draft.libraryId && !libraries.some((item) => item.id === draft.libraryId)) { setChatError('此会话的知识库不可用，请检查资料或新建对话。'); return }
     const scope = browserVisible && !draft.libraryId ? region?.id : undefined
-    if (draft.attachments.length && !connection.vision) { setChatError('当前模型不支持图片，请启用匹配的视觉组件。'); return }
+    if (!drawing && draft.attachments.length && !connection?.vision) { setChatError('当前模型不支持图片，请启用匹配的视觉组件。'); return }
+    if (intent === '改图' && !draft.attachments.length && !reference) { setChatError('请添加参考图，或在有图片的对话中改图。'); return }
+    const planning = drawing && useAgent && approvedPrompt === undefined
+    if (planning && !connection) {
+      if (window.confirm('Agent 需要连接聊天模型。确定前往模型管理，取消则直接使用原文绘图。')) {
+        setPage('models')
+        return
+      }
+      return submit(draft.text.trim())
+    }
+    if (approvedPrompt !== undefined && !approvedPrompt.trim()) { setChatError('绘图提示词不能为空。'); return }
     const input: { role: 'user' | 'assistant'; content: string; attachments?: Attachment[] }[] = []
     for (let i = 0; !scope && i + 1 < draft.messages.length; i += 2) {
       const question = draft.messages[i]
       const answer = draft.messages[i + 1]
-      if (question.role === 'user' && answer.role === 'assistant' && answer.status === 'complete') {
+      if (question.role === 'user' && answer.role === 'assistant' && answer.status === 'complete' && !answer.attachments?.length) {
         input.push({ role: 'user', content: question.content, attachments: question.attachments }, { role: 'assistant', content: answer.content })
       }
     }
     const question: ChatMessage = { id: crypto.randomUUID(), role: 'user', content: draft.text.trim() || '请描述这张图片。', status: 'complete', attachments: draft.attachments }
     const answer: ChatMessage = { id: crypto.randomUUID(), role: 'assistant', content: '', status: 'streaming' }
-    const request = { id: crypto.randomUUID(), draftId: draft.id, answerId: answer.id }
+    const request = { id: crypto.randomUUID(), draftId: draft.id, answerId: answer.id, image: drawing && !planning }
     setChatError('')
     generationRef.current = request
     setGeneration(request)
@@ -541,6 +575,36 @@ function App() {
       messages: item.messages.map((message) => message.id === answer.id ? change(message) : message),
     }))
     try {
+      if (drawing) {
+        const inputs = await Promise.all(refs.map((item) => readImage(item.id)))
+        if (planning) {
+          setProgress('Agent 正在编写绘图提示词…')
+          const text = await imagePrompt(request.id, question.content, inputs)
+          if (text && activeIdRef.current === draft.id) setPreview({ key: previewKey, text })
+          return
+        }
+        const prompt = approvedPrompt?.trim() ?? question.content
+        answer.imagePrompt = prompt
+        setPreview(null)
+        updateDraft(draft.id, (item) => ({ ...item, text: '', attachments: [], updatedAt: Date.now(), messages: [...item.messages, question, answer] }))
+        inserted = true
+        setProgress('正在检查绘图组件与可用显存…')
+        const result = await generateImage({
+          requestId: request.id, prompt, images: inputs, directory: settings.imageDirectory,
+          components: { model: settings.imageModel, encoder: settings.imageEncoder, vae: settings.imageVae, lora: settings.imageLora },
+          size: Number(settings.imageSize), steps: Number(settings.imageSteps),
+        }, (message) => { if (generationRef.current === request) setProgress(message) })
+        if (result.warning) setConnectionError(result.warning)
+        if (!result.image) {
+          updateAnswer((message) => ({ ...message, status: 'stopped' }))
+          return
+        }
+        const output = await storeImage(result.image, `Qwen-Image-${Date.now()}.png`)
+        updateAnswer((message) => ({ ...message, status: 'complete', content: `${inputs.length ? '图片已编辑' : '图片已生成'} · ${result.timing}`, attachments: [output] }))
+        if (activeIdRef.current === draft.id) setReferenceId('')
+        return
+      }
+      if (!connection) throw new Error('模型未连接。')
       const context = [...input.slice(draft.libraryId ? -2 : -100), { role: 'user' as const, content: question.content, attachments: question.attachments }]
       let remaining = 3
       const payload: ChatInput[] = []
@@ -580,6 +644,13 @@ function App() {
       if (inserted) updateAnswer((message) => ({ ...message, status: 'error', error: String(error) }))
       else setChatError(String(error))
     } finally {
+      if (request.image) {
+        try {
+          const current = await currentConnection()
+          setConnection(current)
+          if (!current) setActiveSettings(null)
+        } catch (error) { setConnectionError(`无法确认聊天模型状态：${String(error)}`) }
+      }
       if (inserted) updateAnswer((message) => ({ ...message, steps: message.steps?.map((step) => step.status === 'pending' || step.status === 'running' ? { ...step, status: 'interrupted' } : step) }))
       generationRef.current = null
       setGeneration(null)
@@ -649,7 +720,7 @@ function App() {
     if (!request || stopping) return
     setStopping(true)
     try {
-      if (!await stopChat(request.id)) {
+      if (!await (request.image ? stopImage : stopChat)(request.id)) {
         if (generationRef.current?.id === request.id) setChatError('未能停止回复，请重试。')
         setStopping(false)
       }
@@ -678,6 +749,16 @@ function App() {
       const draft = { ...createDraft(), libraryId }
       saveDrafts([draft, ...draftsRef.current], draft.id)
     }
+    setImageMode('自动')
+    requestAnimationFrame(() => inputRef.current?.focus())
+  }
+
+  function openStudio(id = '') {
+    if (active?.libraryId) newChat()
+    setBrowserOpen(false)
+    setPage('image')
+    setReferenceId(id)
+    setImageMode(id || active?.attachments.length ? '改图' : '画图')
     requestAnimationFrame(() => inputRef.current?.focus())
   }
 
@@ -715,9 +796,12 @@ function App() {
         <nav className="main-nav" id="sidebar-navigation" aria-label="工作空间">
           <div className="nav-group" role="group" aria-labelledby="workspace-heading">
             <div className="nav-heading" id="workspace-heading">工作空间</div>
-            <button className={`nav-item ${page === 'chat' && !browserOpen ? 'active' : ''}`} aria-label="对话" title={sidebarCollapsed ? '对话' : undefined} aria-current={page === 'chat' && !browserOpen ? 'page' : undefined} onClick={() => { setBrowserOpen(false); setPage('chat') }}>
+            <button className={`nav-item ${page === 'chat' && !browserOpen ? 'active' : ''}`} aria-label="对话" title={sidebarCollapsed ? '对话' : undefined} aria-current={page === 'chat' && !browserOpen ? 'page' : undefined} onClick={() => { setBrowserOpen(false); setPage('chat'); setImageMode('自动'); setReferenceId('') }}>
               <MessageCircle size={18} /><span>对话</span>
             </button>
+            {desktopAvailable && <button className={`nav-item ${studio ? 'active' : ''}`} aria-label="画图" title="画图" aria-current={studio ? 'page' : undefined} onClick={() => openStudio()}>
+              <ImageIcon size={18} /><span>{generation?.image ? '画图 · 生成中' : '画图'}</span>
+            </button>}
             {desktopAvailable && <button className={`nav-item ${browserVisible ? 'active' : ''}`} aria-label="浏览器" title={sidebarCollapsed ? '浏览器' : undefined} aria-current={browserVisible ? 'page' : undefined} onClick={() => {
               if (browserVisible) return
               setPage('chat')
@@ -738,6 +822,7 @@ function App() {
             <div className="nav-heading" id="management-heading">管理</div>
             {([
               { id: 'models', label: '模型管理', icon: Boxes },
+              { id: 'imageModels', label: '绘图模型', icon: ImageIcon },
               { id: 'settings', label: '设置', icon: Settings2 },
               { id: 'console', label: '运行控制台', icon: TerminalSquare },
             ] as const).map(({ id, label, icon: Icon }) => (
@@ -758,7 +843,7 @@ function App() {
                 className="history-select"
                 aria-current={draft.id === activeId ? 'true' : undefined}
                 title={draftTitle(draft)}
-                onClick={() => { if (draft.libraryId) setBrowserOpen(false); saveDrafts(drafts, draft.id); setPage('chat') }}
+                onClick={() => { if (draft.libraryId) setBrowserOpen(false); saveDrafts(drafts, draft.id); setPage('chat'); setImageMode('自动'); setReferenceId('') }}
               >
                 {draft.libraryId ? <BookOpen size={15} /> : <MessageCircle size={15} />}
                 <span>{draftTitle(draft)}</span>
@@ -779,14 +864,14 @@ function App() {
 
       {desktopAvailable && <BrowserPane visible={browserVisible} collapsed={sidebarCollapsed} close={() => setBrowserOpen(false)}
         region={region} changeRegion={changeRegion} regionStarting={regionStarting} onTabChanged={browserTabChanged} busy={!!generation} reportUrl={reportUrl} clearReportUrl={setReportUrl} />}
-      <main className="main-panel" hidden={page !== 'chat'}>
+      <main className="main-panel" hidden={page !== 'chat' && !studio}>
         <header className="topbar">
           <div className="topbar-content content-frame">
-            <div className="page-title" title={title}><MessageCircle size={16} /><span>{title}</span></div>
+            <div className="page-title" title={title}>{studio ? <ImageIcon size={16} /> : <MessageCircle size={16} />}<span>{studio ? '画图 · Qwen Image 2.1' : title}</span></div>
             <button className="text-button clear-chat" disabled={!active || (!active.messages.length && !active.text && !active.attachments.length) || generation?.draftId === activeId || addingImage} onClick={() => deleteDraft(activeId, true)}>
               <Trash2 size={14} />清空会话
             </button>
-            <div className={`engine-status ${connection ? 'connected' : ''}`}><span className="engine-dot" />{loadingModelPath ? '模型加载中' : connecting ? '处理中' : connection ? '模型已连接' : '模型未连接'}</div>
+            {studio ? <button className="text-button" onClick={() => setPage('imageModels')}>{settings.imageSize} × {settings.imageSize} · {settings.imageSteps} 步 · 绘图模型</button> : <div className={`engine-status ${connection ? 'connected' : ''}`}><span className="engine-dot" />{loadingModelPath ? '模型加载中' : connecting ? '处理中' : connection ? '模型已连接' : '模型未连接'}</div>}
           </div>
         </header>
 
@@ -794,9 +879,9 @@ function App() {
           {!active?.messages.length ? <div className="welcome-scroll content-frame">
             <div className="welcome">
               <div className="welcome-icon"><Sparkles size={25} strokeWidth={1.7} /></div>
-              <h1>今天想聊点什么？</h1>
-              <p>从一个问题开始，慢慢找到答案。</p>
-              <div className="suggestions">
+              <h1>{studio ? '想画一张什么图？' : '今天想聊点什么？'}</h1>
+              <p>{studio ? '交给 Agent 编写提示词，或直接绘图。添加图片即可编辑。' : '从一个问题开始，慢慢找到答案。'}</p>
+              {!studio && <div className="suggestions">
                 {prompts.map(({ icon: Icon, label, text }) => (
                   <button key={label} className="suggestion" onClick={() => insertPrompt(text)}>
                     <Icon size={18} strokeWidth={1.7} />
@@ -804,7 +889,7 @@ function App() {
                     <span className="suggestion-arrow" aria-hidden="true">↗</span>
                   </button>
                 ))}
-              </div>
+              </div>}
             </div>
           </div> : <div
             className="messages-scroll"
@@ -817,7 +902,13 @@ function App() {
             <div className="content-frame message-list" aria-live="polite">
               {active.messages.map((message) => <article key={message.id} className={`chat-message ${message.role}`}>
                 <div className="message-author">{message.role === 'user' ? '你' : 'Lite 助手'}</div>
-                {!!message.attachments?.length && <div className="message-images">{message.attachments.map((item) => images[item.id] && <img key={item.id} src={images[item.id]} alt={item.name} />)}</div>}
+                {!!message.attachments?.length && <div className="message-images">{message.attachments.map((item) => images[item.id] && <div key={item.id}>
+                  <img src={images[item.id]} alt={item.name} />
+                  {desktopAvailable && !active.libraryId && <div>
+                    <button className="text-button" disabled={!!generation || !!active.attachments.length} onClick={() => openStudio(item.id)}>编辑此图</button>
+                    {message.role === 'assistant' && <a className="text-button" href={images[item.id]} download={item.name}>保存 PNG</a>}
+                  </div>}
+                </div>)}</div>}
                 <div className="message-content">{message.role === 'assistant' && message.content
                   ? <Markdown remarkPlugins={[remarkGfm]} components={{
                     table: ({ children, ...props }) => <div className="markdown-table"><table {...props}>{children}</table></div>,
@@ -829,6 +920,7 @@ function App() {
                     }}>{children}</a>,
                   }}>{message.content}</Markdown>
                   : message.content || (message.status === 'streaming' ? '正在等待回复…' : '')}</div>
+                {message.imagePrompt && <details className="knowledge-sources"><summary>实际绘图提示词</summary><p>{message.imagePrompt}</p></details>}
                 {message.sources?.map((source, i) => <details className="knowledge-sources" key={i}>
                   <summary>[{i + 1}] {source.file} · 第 {source.part} 段</summary><p>{source.text}</p>
                 </details>)}
@@ -860,6 +952,25 @@ function App() {
             {generation && generation.draftId !== activeId && <div className="generation-notice">其他对话正在生成回复</div>}
             {generation?.draftId === activeId && progress && <div className="generation-notice" role="status">{progress}</div>}
             <div className="composer">
+              {desktopAvailable && !active?.libraryId && !browserVisible && <div className="image-modes">
+                {(studio ? ['画图', '改图'] as const : ['自动', '聊天', '画图', '改图'] as const).map((mode) =>
+                  <button key={mode} className="text-button" aria-pressed={imageMode === mode} disabled={!!generation} onClick={() => { setImageMode(mode); setReferenceId('') }}>{mode}</button>)}
+                {drawing && <>
+                  <span>{active?.attachments.length ? '使用附件改图' : intent === '改图' ? reference ? `参考：${reference.name}` : '请添加参考图' : 'Qwen Image 2.1'}</span>
+                  <span className="composer-divider" aria-hidden="true" />
+                  <button className="text-button" disabled={!!generation} aria-pressed={useAgent} onClick={() => setUseAgent(true)}>Agent 写提示词</button>
+                  <button className="text-button" disabled={!!generation} aria-pressed={!useAgent} onClick={() => { setUseAgent(false); setPreview(null) }}>直接绘图</button>
+                  <span>{useAgent ? refs.length && connection && !connection.vision ? 'Agent 仅依据文字撰写，原图仍用于编辑' : '确认提示词后才开始绘图' : '直接使用输入的描述'}</span>
+                </>}
+              </div>}
+              {reviewing && preview && <div className="prompt-review">
+                <label>确认或修改绘图提示词<textarea aria-label="绘图提示词" rows={4} value={preview.text} disabled={!!generation} onChange={(e) => setPreview({ key: previewKey, text: e.target.value })} /></label>
+                <div className="action-group">
+                  <button className="primary-button" disabled={!preview.text.trim() || !!generation || addingImage} onClick={() => void submit(preview.text)}>确认并绘图</button>
+                  <button className="secondary-button" disabled={!!generation} onClick={() => void submit()}>重新撰写</button>
+                  <button className="text-button" disabled={!!generation} onClick={() => setPreview(null)}>取消</button>
+                </div>
+              </div>}
               {!!active?.attachments.length && <div className="composer-attachments">{active.attachments.map((item) => <div className="attachment-preview" key={item.id}>
                 {images[item.id] && <img src={images[item.id]} alt={item.name} />}
                 <button aria-label={`移除${item.name}`} onClick={() => void removeAttachment(item.id)}><X size={12} /></button>
@@ -869,18 +980,18 @@ function App() {
                 value={active?.text ?? ''}
                 onChange={(event) => updateText(event.target.value)}
                 onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && connection && !generationRef.current) {
+                  if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && canSend && !reviewing && !generationRef.current) {
                     event.preventDefault()
                     void submit()
                   }
                 }}
-                placeholder={region?.state === 'selected' ? '针对选中区域提问…' : '输入你的问题...'}
+                placeholder={drawing ? '描述画面或修改要求…' : region?.state === 'selected' ? '针对选中区域提问…' : '输入你的问题...'}
                 aria-label="输入你的问题"
                 rows={2}
               />
               <div className="composer-footer">
                 <div className="composer-tools">
-                  <details
+                  {!studio && <details
                     className="model-picker"
                     ref={modelPickerRef}
                     onBlur={(event) => {
@@ -904,8 +1015,8 @@ function App() {
                       }}>{model.name}</button>)}
                       <button onClick={() => { if (modelPickerRef.current) modelPickerRef.current.open = false; setPage('models') }}>管理模型与下载 <span>→</span></button>
                     </div>
-                  </details>
-                  {desktopAvailable && !browserVisible && <label className="knowledge-picker" title="切换知识库会新建独立会话，保留原对话">
+                  </details>}
+                  {desktopAvailable && !browserVisible && !studio && <label className="knowledge-picker" title="切换知识库会新建独立会话，保留原对话">
                     <BookOpen size={15} />
                     <select aria-label="对话知识库" disabled={!!generation || addingImage} value={active?.libraryId ?? ''} onChange={(e) => {
                       if (e.target.value === 'manage') setPage('knowledge')
@@ -920,7 +1031,7 @@ function App() {
                   </label>}
                   <span className="composer-divider" aria-hidden="true" />
                   {active?.libraryId ? <span className="knowledge-mode">仅依据原文</span> : <>
-                  <button className={`composer-tool approval-toggle ${allowAll ? 'active' : ''}`} disabled={!!generation && !allowAll} aria-pressed={allowAll} title={allowAll ? '回车、表单提交和可识别的发送、发布仍需确认，点击恢复手动审批' : '工具逐次审批，点击切换为全部允许'} onClick={() => setApprovalMode(!allowAll)}><ShieldCheck size={16} /><span>{allowAll ? '全部允许' : '手动审批'}</span></button>
+                  {!studio && <button className={`composer-tool approval-toggle ${allowAll ? 'active' : ''}`} disabled={!!generation && !allowAll} aria-pressed={allowAll} title={allowAll ? '回车、表单提交和可识别的发送、发布仍需确认，点击恢复手动审批' : '工具逐次审批，点击切换为全部允许'} onClick={() => setApprovalMode(!allowAll)}><ShieldCheck size={16} /><span>{allowAll ? '全部允许' : '手动审批'}</span></button>}
                   <input ref={fileRef} type="file" accept="image/png,image/jpeg,image/webp" multiple hidden onChange={(event) => { const files = Array.from(event.target.files ?? []); event.target.value = ''; if (files.length) void attach(files) }} />
                   <button className="composer-tool" disabled={addingImage} aria-label="添加图片" title="添加图片" onClick={() => fileRef.current?.click()}><Paperclip size={16} /></button>
                   <button className="composer-tool" disabled={addingImage} aria-label="截图" title={desktopAvailable ? '拖框截图（Esc 取消，结果复制到剪贴板）' : '选择屏幕或窗口并截图'} onClick={() => void attach('screenshot')}><Scan size={16} /></button>
@@ -928,7 +1039,7 @@ function App() {
                 </div>
                 {generation
                   ? <button className="send-button stopping-button" disabled={stopping} aria-label="停止生成" title="停止生成" onClick={() => void stop()}><Square size={13} fill="currentColor" /></button>
-                  : <button className="send-button" disabled={!connection || addingImage || regionStarting || region?.state === 'picking' || (!active?.text.trim() && !active?.attachments.length)} aria-label={connection ? '发送' : '模型未连接，无法发送'} title={connection ? '发送' : '模型未连接'} onClick={() => void submit()}><ArrowUp size={16} /></button>}
+                  : <button className="send-button" disabled={reviewing || !canSend || addingImage || regionStarting || region?.state === 'picking' || (!active?.text.trim() && !active?.attachments.length)} aria-label={drawing ? useAgent ? '编写提示词' : intent : connection ? '发送' : '模型未连接，无法发送'} title={drawing ? useAgent ? '编写提示词' : intent : connection ? '发送' : '模型未连接'} onClick={() => void submit()}><ArrowUp size={16} /></button>}
               </div>
             </div>
           </div>
@@ -950,7 +1061,8 @@ function App() {
           else setModelsError('')
         }}
         desktop={desktopAvailable} settings={settings} models={models} onSaveSettings={saveSettings} onRefresh={refreshModels} onStart={(next) => void start(next.modelPath, next)} onStop={() => void stopRuntime()} />
-      <ConsolePage key={`console-${settings.engine}`} hidden={page !== 'console'} connected={!!connection} engine={settings.engine} />
+      <ImageModelsPage hidden={page !== 'imageModels'} settings={settings} busy={!!generation || connecting} onSave={saveSettings} />
+      <ConsolePage key={`console-${settings.engine}`} hidden={page !== 'console'} connected={!!connection} drawing={!!generation?.image} engine={settings.engine} />
       <SettingsPage hidden={page !== 'settings'} section={settingsSection} onSection={setSettingsSection} theme={theme} onTheme={changeTheme} connection={connection} settings={settings} activeSettings={activeSettings} onSave={saveSettings} busy={connecting || !!generation || taskBusy || installingEngine} onRestart={() => { if (window.confirm('重启由本应用管理的模型？')) void start() }} />
     </div>
   )

@@ -103,12 +103,13 @@ export const resolveAgentApproval = (requestId: string, approvalId: string, appr
   invoke('resolve_agent_approval', { requestId, approvalId, approved })
 
 export const defaultEngine = (backend: string, current: string): Promise<string> => invoke('default_engine', { backend, current })
-export const chooseFile = (kind: 'engine' | 'model' | 'strata'): Promise<string | null> => invoke('choose_file', { kind })
+export const chooseFile = (kind: 'engine' | 'model' | 'strata' | 'image' | 'lora'): Promise<string | null> => invoke('choose_file', { kind })
 export const chooseDirectory = (): Promise<string | null> => invoke('choose_directory')
 export const listModels = (directory: string, engine: Engine): Promise<LocalModel[]> => invoke('list_models', { directory, engine })
 export const registerModel = (path: string, engine: Engine, restore = true): Promise<boolean> => invoke('register_model', { path, engine, restore })
 export const setModelProjector = (path: string, projector: string): Promise<void> => invoke('set_model_projector', { path, projector })
 export const runtimeLog = (engine: Engine): Promise<string> => invoke('runtime_log', { engine })
+export const imageLog = (): Promise<string> => invoke('image_log')
 export const startModel = (options: StartOptions): Promise<Connection> => invoke('start_model', { options })
 export const stopModel = (): Promise<void> => invoke('stop_model')
 

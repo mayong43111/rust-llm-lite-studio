@@ -1,3 +1,4 @@
+pub mod image;
 mod strata;
 
 use crate::backend::{Backend, Connection, agent::JobProcess};
@@ -19,7 +20,9 @@ const LOG_LIMIT: usize = 64 * 1024;
 
 #[derive(Default)]
 pub struct Runtime {
-    child: Mutex<Option<ModelProcess>>,
+    child: Mutex<Option<(ModelProcess, StartOptions)>>,
+    image_request: Mutex<Option<String>>,
+    image_log: Arc<Mutex<VecDeque<u8>>>,
     log_engine: Mutex<Option<Engine>>,
     log: Arc<Mutex<VecDeque<u8>>>,
 }
@@ -73,7 +76,7 @@ pub struct LocalModel {
     projector_path: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartOptions {
     engine: Engine,
@@ -137,7 +140,7 @@ fn capture(reader: impl Read + Send + 'static, log: Arc<Mutex<VecDeque<u8>>>) {
 
 fn stop_owned(runtime: &Runtime) -> Result<(), String> {
     let mut slot = runtime.child.lock().map_err(|_| "模型进程状态不可用。")?;
-    if let Some(ModelProcess::Llama(child)) = slot.as_mut() {
+    if let Some((ModelProcess::Llama(child), _)) = slot.as_mut() {
         if child
             .try_wait()
             .map_err(|error| format!("检查模型进程失败：{error}"))?
@@ -151,7 +154,7 @@ fn stop_owned(runtime: &Runtime) -> Result<(), String> {
             .wait()
             .map_err(|error| format!("等待模型进程退出失败：{error}"))?;
     }
-    if let Some(ModelProcess::Strata(job, _config)) = slot.take() {
+    if let Some((ModelProcess::Strata(job, _config), _)) = slot.take() {
         job.stop()?;
     }
     Ok(())
@@ -213,6 +216,8 @@ pub async fn choose_file(kind: String) -> Result<Option<String>, String> {
     let dialog = match kind.as_str() {
         "model" => dialog.add_filter("GGUF", &["gguf"]),
         "strata" => dialog.add_filter("Strata", &["strata"]),
+        "image" => dialog.add_filter("Qwen Image 2.1", &["safetensors", "gguf"]),
+        "lora" => dialog.add_filter("LoRA", &["safetensors"]),
         "engine" => dialog.add_filter("llama-server", &["exe"]),
         _ => return Err("不支持的文件类型。".into()),
     };
@@ -475,6 +480,14 @@ async fn start_managed(
     runtime: &Runtime,
     backend: &Backend,
 ) -> Result<Connection, String> {
+    launch_managed(options, runtime, backend.transition()?).await
+}
+
+async fn launch_managed(
+    options: StartOptions,
+    runtime: &Runtime,
+    transition: crate::backend::Transition<'_>,
+) -> Result<Connection, String> {
     if !(512..=1_048_576).contains(&options.context)
         || (options.engine == Engine::Llama
             && (!(1..=256).contains(&options.threads)
@@ -505,7 +518,6 @@ async fn start_managed(
             (model, Launch::Llama(command))
         }
     };
-    let transition = backend.transition()?;
     stop_owned(runtime)?;
     transition.clear()?;
     runtime.log.lock().map_err(|_| "模型日志不可用。")?.clear();
@@ -538,7 +550,7 @@ async fn start_managed(
     } else {
         180
     };
-    *runtime.child.lock().map_err(|_| "模型进程状态不可用。")? = Some(child);
+    *runtime.child.lock().map_err(|_| "模型进程状态不可用。")? = Some((child, options));
     wait_for_model(runtime, transition, port, &model, attempts).await
 }
 
@@ -632,7 +644,7 @@ async fn wait_for_model(
         for _ in 0..attempts {
             {
                 let mut slot = runtime.child.lock().map_err(|_| "模型进程状态不可用。")?;
-                let child = slot.as_mut().ok_or("模型进程已停止。")?;
+                let (child, _) = slot.as_mut().ok_or("模型进程已停止。")?;
                 if let Some(status) = child.try_wait()? {
                     return Err(format!("模型进程已退出：{status}，请查看运行控制台。"));
                 }

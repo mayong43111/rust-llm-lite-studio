@@ -12,6 +12,51 @@ use tauri::State;
 
 pub(crate) static LIBRARY_LOCK: Mutex<()> = Mutex::new(());
 
+#[derive(Default)]
+pub struct ImageDownload(Mutex<Option<Arc<AtomicBool>>>);
+
+#[tauri::command]
+pub fn pause_image_download(state: State<'_, ImageDownload>) -> Result<(), String> {
+    let guard = state.0.lock().map_err(|_| "下载状态不可用")?;
+    guard
+        .as_ref()
+        .ok_or("没有正在下载的绘图组件")?
+        .store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn download_image_bundle(
+    directory: String,
+    options: NetworkOptions,
+    progress: tauri::ipc::Channel<String>,
+    state: State<'_, ImageDownload>,
+) -> Result<(), String> {
+    let settings = network_settings(&options)?;
+    let stop = Arc::new(AtomicBool::new(false));
+    {
+        let mut guard = state.0.lock().map_err(|_| "下载状态不可用")?;
+        if guard.is_some() {
+            return Err("绘图组件正在下载。".into());
+        }
+        *guard = Some(stop.clone());
+    }
+    let result = tauri::async_runtime::spawn_blocking(move || {
+        install::image_bundle(
+            &settings,
+            std::path::Path::new(&directory),
+            &|text| {
+                let _ = progress.send(text);
+            },
+            &stop,
+        )
+        .map_err(|e| format!("{e:#}"))
+    })
+    .await;
+    *state.0.lock().map_err(|_| "下载状态不可用")? = None;
+    result.map_err(|e| format!("绘图组件下载任务失败：{e}"))?
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NetworkOptions {

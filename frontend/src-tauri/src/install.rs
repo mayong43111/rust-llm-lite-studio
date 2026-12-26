@@ -170,7 +170,13 @@ pub(crate) fn probe(client: &Client, url: &str, size: u64) -> Result<f64> {
     );
     let mut sample = vec![0; sample_size as usize];
     response.read_exact(&mut sample)?;
-    if url.to_ascii_lowercase().ends_with(".strata") {
+    if url.to_ascii_lowercase().ends_with(".safetensors") {
+        let header = u64::from_le_bytes(sample.get(..8).context("文件头过短")?.try_into()?);
+        ensure!(
+            header > 0 && header <= size - 8 && sample.get(8) == Some(&b'{'),
+            "无效的 Safetensors 数据"
+        );
+    } else if url.to_ascii_lowercase().ends_with(".strata") {
         ensure!(sample.starts_with(b"STRATA\0"), "无效的 Strata 数据");
     } else {
         ensure!(sample.starts_with(b"GGUF"), "无效的 GGUF 数据");
@@ -393,6 +399,73 @@ fn install_model(
     )?;
     install_file(routes, model, &file, report, &AtomicBool::new(false))
 }
+
+pub(crate) const IMAGE_FILES: [(&str, u64, &str); 3] = [
+    (
+        "diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+        7256783064,
+        "cb74113cb03faecd79611b01fd7fd642f0aa60d6f0b95086abee214d75eaa57d",
+    ),
+    (
+        "text_encoders/qwen3vl_8b_int8_convrot.safetensors",
+        9350798360,
+        "8bfd0f6e12abf2d2d697ecc888e5e90b0d6741d6708f05799f53afa560452e8f",
+    ),
+    (
+        "vae/qwen_image_2.1_vae_bf16.safetensors",
+        675509688,
+        "bb21f7473051e1ac368515dd3f2e15cd44d7a11748ee8823e1ddca3e4876b7c9",
+    ),
+];
+
+pub(crate) fn image_bundle(
+    settings: &Settings,
+    root: &Path,
+    report: &Report,
+    stop: &AtomicBool,
+) -> Result<()> {
+    ensure!(root.is_absolute(), "请选择绘图模型目录");
+    fs::create_dir_all(root)?;
+    let mut remaining = 0;
+    for (name, size, _) in IMAGE_FILES {
+        let path = root.join(name);
+        if !path.try_exists()? {
+            let part = path.with_extension("part");
+            remaining += size.saturating_sub(if part.try_exists()? {
+                part.metadata()?.len()
+            } else {
+                0
+            });
+        }
+    }
+    check_free(root, remaining)?;
+    for (name, size, hash) in IMAGE_FILES {
+        ensure!(!stop.load(Ordering::Relaxed), "下载暂停");
+        let path = root.join(name);
+        if path.try_exists()? {
+            report(format!("校验已有文件 · {name}"));
+            verify(&path, size, hash)
+                .with_context(|| format!("已有文件校验失败，未覆盖：{name}"))?;
+            continue;
+        }
+        let file = hub::File {
+            name: name.into(),
+            size,
+            hash: hash.into(),
+        };
+        let routes = mirrors(
+            settings,
+            Provider::HuggingFace,
+            "Comfy-Org/Qwen-Image-2.1",
+            "aacf31a6d48e707f352ecba714cee0680da3479b",
+            &file,
+            report,
+        )?;
+        install_file(routes, &path, &file, report, stop)?;
+    }
+    Ok(())
+}
+
 fn install_file(
     routes: Vec<(Client, String)>,
     model: &Path,
@@ -616,6 +689,24 @@ mod tests {
         net::TcpListener,
         process::Command,
     };
+
+    #[test]
+    #[ignore = "checks an existing Qwen Image 2.1 bundle without downloading weights"]
+    fn verify_image_bundle() -> Result<()> {
+        let root = PathBuf::from(env::var("LITE_TEST_IMAGE_DIR")?);
+        ensure!(
+            IMAGE_FILES
+                .iter()
+                .all(|(name, _, _)| root.join(name).is_file()),
+            "缺少测试权重"
+        );
+        image_bundle(
+            &Settings::default(),
+            &root,
+            &|text| println!("{text}"),
+            &AtomicBool::new(false),
+        )
+    }
 
     #[test]
     fn resume_validates_range_and_hash() -> Result<()> {
