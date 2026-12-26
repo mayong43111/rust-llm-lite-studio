@@ -36,10 +36,10 @@ import { SettingsPage } from './pages/SettingsPage'
 import type { SettingsSection } from './pages/SettingsPage'
 import { agentChat, captureRegion, confirmChatAction, connectLocal, currentConnection, defaultEngine, desktopAvailable, expandBrowser, listModels, projectorForModel, registerModel, resolveAgentApproval, startModel, stopChat, stopModel } from './backend'
 import type { ChatInput, Connection, LocalModel } from './backend'
-import { defaultSettings, loadSettings, SETTINGS_KEY, validateSettings } from './settings'
+import { defaultSettings, loadSettings, modelEngine, saveEngineProfile, SETTINGS_KEY, validateSettings } from './settings'
 import type { AppSettings } from './settings'
 import { addImage, captureScreen, deleteImages, readImage } from './attachments'
-import { displayPath, samePath } from './paths'
+import { displayPath, isStrata, samePath } from './paths'
 import type { Attachment } from './attachments'
 import './App.css'
 import './pages.css'
@@ -218,6 +218,8 @@ function App() {
   const fileRef = useRef<HTMLInputElement>(null)
   const followMessages = useRef(true)
   const legacyModelChecked = useRef(false)
+  const [modelRevision, setModelRevision] = useState(0)
+  const [installingEngine, setInstallingEngine] = useState(false)
   const active = drafts.find((draft) => draft.id === activeId)
   const recent = drafts.filter((draft) => draft.text.trim() || draft.messages.length || draft.attachments.length).sort((a, b) => b.updatedAt - a.updatedAt)
   const title = active ? draftTitle(active) : '新对话'
@@ -225,33 +227,35 @@ function App() {
   const imageIds = JSON.stringify([...(active?.attachments ?? []), ...(active?.messages.flatMap((message) => message.attachments ?? []) ?? [])].map((item) => item.id))
 
   useEffect(() => {
-    if (!desktopAvailable) return
+    if (!desktopAvailable || settings.engine !== 'llama-server') return
     void defaultEngine().then((path) => {
-      if (path) setSettings((current) => current.enginePath ? current : { ...current, enginePath: path })
+      if (path) setSettings((current) => current.engine !== 'llama-server' || current.enginePath ? current : { ...current, enginePath: path })
     }).catch((error: unknown) => setModelsError(String(error)))
-  }, [])
+  }, [settings.engine])
 
   useEffect(() => {
     if (!desktopAvailable) return
     let active = true
     void (async () => {
       try {
-        let items = await listModels(settings.modelDirectory)
+        let items = await listModels(settings.modelDirectory, settings.engine)
         if (!active) return
         setModels(items)
         setModelsError('')
-        if (!legacyModelChecked.current) {
+        if (settings.engine === 'llama-server' && !legacyModelChecked.current) {
           legacyModelChecked.current = true
           const legacy = settingsInitial.data.modelPath
-          if (legacy && !items.some((model) => samePath(model.path, legacy))) {
-            if (await registerModel(legacy, false)) items = await listModels(settings.modelDirectory)
-            if (active) setModels(items)
+          if (legacy && !isStrata(legacy) && !items.some((model) => samePath(model.path, legacy))) {
+            if (await registerModel(legacy, settings.engine, false) && active) {
+              items = await listModels(settings.modelDirectory, settings.engine)
+              if (active) setModels(items)
+            }
           }
         }
       } catch (error) { if (active) setModelsError(String(error)) }
     })()
     return () => { active = false }
-  }, [settings.modelDirectory, settingsInitial.data.modelPath])
+  }, [settings.engine, settings.modelDirectory, settingsInitial.data.modelPath, modelRevision])
 
   useEffect(() => {
     let active = true
@@ -318,8 +322,18 @@ function App() {
 
   function saveSettings(next: AppSettings): boolean {
     if (settingsInitial.error) return false
+    if (next.engine !== settings.engine && (connection || connecting || installingEngine || dailyBusy || generationRef.current)) {
+      setSettingsError('切换引擎前请先停止模型并结束当前任务。')
+      return false
+    }
     try {
+      if (next.engine !== settings.engine) saveEngineProfile(settings)
       localStorage.setItem(SETTINGS_KEY, JSON.stringify(next))
+      if (next.engine !== settings.engine) {
+        setModels([])
+        setModelsError('')
+        setConnectionError('')
+      }
       setSettings(next)
       setSettingsError('')
       return true
@@ -329,9 +343,13 @@ function App() {
     }
   }
 
-  async function refreshModels(directory = settings.modelDirectory) {
-    try { setModels(await listModels(directory)); setModelsError('') }
-    catch (error) { setModelsError(String(error)) }
+  function refreshModels() {
+    setModelRevision((revision) => revision + 1)
+  }
+
+  function openEngineSettings() {
+    setSettingsSection('inference')
+    setPage('settings')
   }
 
   async function start(path = settings.modelPath, current = settings) {
@@ -339,7 +357,11 @@ function App() {
     const next = { ...current, modelPath: path }
     const invalid = validateSettings(next)
     if (invalid) { setConnectionError(invalid); return }
-    if (!next.enginePath || !next.modelPath) { setConnectionError('请选择本机 llama-server 和模型文件。'); return }
+    if (path && modelEngine(path) !== next.engine) {
+      setConnectionError(`请先在「引擎启动参数」中选择 ${modelEngine(path)} 并保存。`)
+      return
+    }
+    if (!next.modelPath || (next.engine === 'llama-server' && !next.enginePath)) { setConnectionError('请选择本机 llama-server 和模型文件。'); return }
     setConnecting(true)
     setLoadingModelPath(next.modelPath)
     setConnectionError('')
@@ -347,7 +369,7 @@ function App() {
     setActiveSettings(null)
     try {
       const current = await startModel({
-        enginePath: next.enginePath, modelPath: next.modelPath, projectorPath: next.projectorPath,
+        engine: next.engine, enginePath: next.enginePath, modelPath: next.modelPath, projectorPath: next.projectorPath,
         backend: next.backend, context: Number(next.context), threads: Number(next.threads), layers: Number(next.layers),
       })
       setConnection(current)
@@ -843,7 +865,7 @@ function App() {
                   >
                     <summary title={loadingModelPath ?? connection?.model}><Boxes size={15} /><span>{loadingModelPath ? '模型加载中…' : connection?.model ?? '选择模型'}</span><ChevronDown size={14} /></summary>
                     <div className="model-menu">
-                      <div className="model-menu-title">本地模型</div>
+                      <div className="model-menu-title">本地模型 · {settings.engine}</div>
                       {!models.length && <div className="model-menu-empty">{desktopAvailable ? '尚未发现本地模型' : '请在桌面程序中使用本地模型'}</div>}
                       {models.map((model) => <button key={model.path} disabled={connecting || !!generation} title={displayPath(model.path)} onClick={async () => {
                         if (connection && !await confirmAction('启动所选模型？本应用启动的模型将被停止；外部服务不会被停止。')) return
@@ -873,9 +895,9 @@ function App() {
         setReportUrl(url)
         void expandBrowser().catch((error) => setChatError(String(error)))
       }} />}
-      <ModelsPage hidden={page !== 'models'} onNetwork={() => { setSettingsSection('network'); setPage('settings') }} connection={connection} port={port} onPort={setPort} onConnect={() => void connect()} connecting={connecting} loadingModelPath={loadingModelPath} blocked={!!generation || dailyBusy} connectionError={connectionError || settingsError} desktop={desktopAvailable} settings={settings} models={models} modelsError={modelsError} onSaveSettings={saveSettings} onRefresh={() => void refreshModels()} onStart={(next) => void start(next.modelPath, next)} onStop={() => void stopRuntime()} />
-      <ConsolePage hidden={page !== 'console'} connected={!!connection} />
-      <SettingsPage hidden={page !== 'settings'} section={settingsSection} onSection={setSettingsSection} theme={theme} onTheme={changeTheme} connection={connection} settings={settings} activeSettings={activeSettings} onSave={saveSettings} busy={connecting || !!generation || dailyBusy} onRestart={() => { if (window.confirm('重启由本应用管理的模型？')) void start() }} />
+      <ModelsPage key={settings.engine} hidden={page !== 'models'} onEngine={openEngineSettings} onInstalling={setInstallingEngine} onNetwork={() => { setSettingsSection('network'); setPage('settings') }} connection={connection} port={port} onPort={setPort} onConnect={() => void connect()} connecting={connecting} loadingModelPath={loadingModelPath} blocked={!!generation || dailyBusy} connectionError={connectionError || settingsError} desktop={desktopAvailable} settings={settings} models={models} modelsError={modelsError} onSaveSettings={saveSettings} onRefresh={refreshModels} onStart={(next) => void start(next.modelPath, next)} onStop={() => void stopRuntime()} />
+      <ConsolePage key={`console-${settings.engine}`} hidden={page !== 'console'} connected={!!connection} engine={settings.engine} />
+      <SettingsPage hidden={page !== 'settings'} section={settingsSection} onSection={setSettingsSection} theme={theme} onTheme={changeTheme} connection={connection} settings={settings} activeSettings={activeSettings} onSave={saveSettings} busy={connecting || !!generation || dailyBusy || installingEngine} onRestart={() => { if (window.confirm('重启由本应用管理的模型？')) void start() }} />
     </div>
   )
 }

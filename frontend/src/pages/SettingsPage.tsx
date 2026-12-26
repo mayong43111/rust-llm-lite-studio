@@ -1,10 +1,10 @@
 import { useEffect, useState } from 'react'
 import { RotateCcw, Settings2 } from 'lucide-react'
 import { PageTabs } from './PageTabs'
-import { browserProxy, clearBrowserCookies, desktopAvailable, saveBrowserProxy, testModelRoutes } from '../backend'
+import { browserProxy, clearBrowserCookies, desktopAvailable, downloadTasks, saveBrowserProxy, testModelRoutes } from '../backend'
 import type { BrowserProxy, Connection } from '../backend'
-import { defaultSettings, networkOptions, validateSettings } from '../settings'
-import type { AppSettings } from '../settings'
+import { defaultSettings, engines, modelEngine, networkOptions, switchEngine, validateSettings } from '../settings'
+import type { AppSettings, Engine } from '../settings'
 import { displayPath } from '../paths'
 
 export type SettingsSection = 'runtime' | 'inference' | 'network' | 'appearance'
@@ -25,6 +25,29 @@ function NumberField({ label, value, min, max, step, onChange }: { label: string
 
 export function SettingsPage({ hidden, section, onSection, theme, onTheme, connection, settings, activeSettings, onSave, onRestart, busy }: { hidden: boolean; section: SettingsSection; onSection: (section: SettingsSection) => void; theme: 'light' | 'dark'; onTheme: (theme: 'light' | 'dark') => void; connection: Connection | null; settings: AppSettings; activeSettings: AppSettings | null; onSave: (settings: AppSettings) => boolean; onRestart: () => void; busy: boolean }) {
   const [fields, setFields] = useState<AppSettings>(settings)
+  const strata = fields.engine === 'Strata'
+  const canRestart = settings.modelPath && modelEngine(settings.modelPath) === settings.engine &&
+    (settings.engine === 'Strata' || settings.enginePath) && fields.engine === settings.engine && fields.context === settings.context
+  async function checkSwitch() {
+    if (busy || connection) throw new Error('请先在「模型管理」断开或停止模型，并结束当前任务。')
+    if (!desktopAvailable) return
+    const [tasks, failure] = await downloadTasks(settings.engine)
+    if (failure) throw new Error(failure)
+    if (tasks.some((task) => ['running', 'queued', 'pausing', 'cancelling'].includes(task.state))) {
+      throw new Error('请先在「下载任务」中暂停全部下载，等待暂停完成后再切换引擎。')
+    }
+  }
+  async function selectEngine(engine: Engine) {
+    if (engine === fields.engine) return
+    setSaving(true)
+    try {
+      if (engine !== settings.engine) await checkSwitch()
+      setFields(engine === settings.engine ? settings : switchEngine(fields, engine))
+      setRouteResult('')
+      setNotice('保存设置后，模型库、搜索和下载将切换至所选引擎。')
+    } catch (error) { setNotice(error instanceof Error ? error.message : String(error)) }
+    finally { setSaving(false) }
+  }
   const [loadedSettings, setLoadedSettings] = useState(settings)
   const [notice, setNotice] = useState('')
   const [routeResult, setRouteResult] = useState('')
@@ -63,6 +86,7 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
     const changed = proxy.mode !== savedProxy.mode || proxy.address !== savedProxy.address || proxy.domains !== savedProxy.domains
     setSaving(true)
     try {
+      if (fields.engine !== settings.engine) await checkSwitch()
       if (desktopAvailable && (changed || proxyError && section === 'network')) {
         if (busy) { setNotice('请先结束当前任务再更改浏览器代理。'); return }
         await saveBrowserProxy(proxy)
@@ -71,7 +95,7 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
       }
       setNotice(onSave(fields) ? '设置已保存' : '无法保存常规设置，请检查本地存储。')
     } catch (failure) {
-      setNotice(`浏览器代理保存失败：${String(failure)}`)
+      setNotice(`保存设置失败：${String(failure)}`)
     } finally { setSaving(false) }
   }
   if (settings !== loadedSettings) {
@@ -104,19 +128,28 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
                     <div className="surface-card runtime-card"><div className="info-list">{[
                       ['服务地址', connection ? `127.0.0.1:${connection.port}` : '—'],
                       ['模型权重', connection?.model ?? '—'],
-                      ['运行引擎', activeSettings?.enginePath ?? '—'],
+                      ['运行引擎', activeSettings?.engine ?? (connection ? '外部服务' : '—')],
+                      ['推理后端', activeSettings ? (activeSettings.engine === 'Strata' ? '本机预设' : activeSettings.backend) : '—'],
                       ['视觉组件', activeSettings?.projectorPath || (connection?.vision ? '已启用' : '—')],
                       ['上下文', activeSettings?.context ?? '—'],
                     ].map(([label, value]) => <div key={label}><span>{label}</span><strong title={displayPath(value)}>{displayPath(value)}</strong></div>)}</div></div>
                   </section>
-                  <section className="settings-group"><div className="section-heading"><h2>下次启动</h2></div><div className="surface-card runtime-card"><div className="info-list">{[['模型权重', settings.modelPath], ['运行引擎', settings.enginePath], ['推理后端', settings.backend]].map(([label, value]) => <div key={label}><span>{label}</span><strong title={displayPath(value)}>{displayPath(value) || '—'}</strong></div>)}</div></div></section>
+                  <section className="settings-group"><div className="section-heading"><h2>下次启动</h2></div><div className="surface-card runtime-card"><div className="info-list">{[['模型权重', settings.modelPath], ['运行引擎', settings.engine], ['推理后端', settings.engine === 'Strata' ? '本机预设' : settings.backend]].map(([label, value]) => <div key={label}><span>{label}</span><strong title={displayPath(value)}>{displayPath(value) || '—'}</strong></div>)}</div></div></section>
                 </>}
                 {section === 'inference' && <>
                   <section className="settings-group"><div className="section-heading"><div><h2>推理参数</h2><p>保存后用于下一条消息。</p></div></div><div className="surface-card"><div className="parameter-list">{numberField('温度', 'temperature', 0, 2, 0.01)}{numberField('Top P', 'topP', 0.01, 1, 0.01)}{numberField('回复上限', 'maxTokens', 1, 65536, 1)}</div></div></section>
-                  <section className="settings-group"><div className="section-heading"><div><h2>引擎启动参数</h2><p>更改后需重启模型才能生效。</p></div></div>
+                  <section className="settings-group"><div className="section-heading"><div><h2>引擎启动参数</h2><p>当前引擎：{settings.engine}。切换前请先停止模型、暂停下载，再选择引擎并保存。</p></div></div>
                     <div className="surface-card">
-                      <div className="backend-row"><span>推理后端</span><div className="segmented">{(['CPU', 'OpenCL', 'Vulkan'] as const).map((item) => <button key={item} className={fields.backend === item ? 'selected' : ''} aria-pressed={fields.backend === item} onClick={() => set('backend', item)}>{item}</button>)}</div></div>
-                      <div className="parameter-list">{numberField('上下文', 'context', 512, 1048576, 512)}{numberField('CPU 线程', 'threads', 1, 256, 1)}{fields.backend !== 'CPU' && numberField('GPU 层数', 'layers', 0, 999, 1)}</div>
+                      <div className="backend-row"><span>运行引擎</span><div className="segmented">
+                        {engines.map((engine) => <button key={engine} disabled={saving || testingRoutes} className={fields.engine === engine ? 'selected' : ''} aria-pressed={fields.engine === engine} onClick={() => void selectEngine(engine)}>{engine}</button>)}
+                      </div></div>
+                      {strata ? <>
+                        <div className="backend-row"><span>上下文预设</span><div className="segmented">{['4096', '8192'].map((size) => <button key={size} className={fields.context === size ? 'selected' : ''} aria-pressed={fields.context === size} onClick={() => set('context', size)}>{size}</button>)}</div></div>
+                        <div className="settings-note">{fields.modelPath ? displayPath(fields.modelPath) : '请在「模型管理」选择 Qwen4 Compact、Balanced 或 Ultra。'}<br />需已安装 Strata q4-lite 运行环境和对应的本机预设。应用将自动加载 PLE 组件。</div>
+                      </> : <>
+                        <div className="backend-row"><span>推理后端</span><div className="segmented">{(['CPU', 'OpenCL', 'Vulkan'] as const).map((item) => <button key={item} className={fields.backend === item ? 'selected' : ''} aria-pressed={fields.backend === item} onClick={() => set('backend', item)}>{item}</button>)}</div></div>
+                        <div className="parameter-list">{numberField('上下文', 'context', 512, 1048576, 512)}{numberField('CPU 线程', 'threads', 1, 256, 1)}{fields.backend !== 'CPU' && numberField('GPU 层数', 'layers', 0, 999, 1)}</div>
+                      </>}
                     </div>
                   </section>
                 </>}
@@ -155,7 +188,7 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
                         const error = validateSettings(fields)
                         if (error) { setNotice(error); return }
                         setTestingRoutes(true)
-                        void testModelRoutes(networkOptions(fields)).then(setRouteResult).catch((failure: unknown) => setRouteResult(String(failure))).finally(() => setTestingRoutes(false))
+                        void testModelRoutes(networkOptions({ ...fields, engine: settings.engine })).then(setRouteResult).catch((failure: unknown) => setRouteResult(String(failure))).finally(() => setTestingRoutes(false))
                       }}>{testingRoutes ? '测试中…' : '测试全部线路'}</button>
                       {routeResult && <pre className="route-results">{routeResult}</pre>}
                     </div>
@@ -170,7 +203,7 @@ export function SettingsPage({ hidden, section, onSection, theme, onTheme, conne
             {notice && <span className="settings-footnote" role="status">{notice}</span>}
             {section === 'appearance'
               ? <span className="settings-footnote">外观设置立即生效</span>
-              : <><button className="text-button" disabled={saving || clearingCookies} onClick={() => { setFields(defaultSettings); setProxy(defaultBrowserProxy); setNotice('') }}><RotateCcw size={14} />恢复默认</button><button className="text-button" disabled={saving || clearingCookies} onClick={() => { setFields(settings); setProxy(savedProxy); setNotice('') }}>撤销修改</button><span /><button className="secondary-button" disabled={busy || clearingCookies || !settings.modelPath || !settings.enginePath} onClick={onRestart}>重启模型</button><button className="primary-button" disabled={saving || clearingCookies} onClick={() => void save()}>保存设置</button></>}
+              : <><button className="text-button" disabled={saving || clearingCookies} onClick={() => { setFields(defaultSettings); setProxy(defaultBrowserProxy); setNotice('') }}><RotateCcw size={14} />恢复默认</button><button className="text-button" disabled={saving || clearingCookies} onClick={() => { setFields(settings); setProxy(savedProxy); setNotice('') }}>撤销修改</button><span /><button className="secondary-button" disabled={busy || clearingCookies || !canRestart} onClick={onRestart}>重启模型</button><button className="primary-button" disabled={saving || clearingCookies} onClick={() => void save()}>保存设置</button></>}
           </div>
         </div>
       </div>

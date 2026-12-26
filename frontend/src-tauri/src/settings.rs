@@ -209,6 +209,8 @@ impl Backend {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Settings {
     #[serde(default)]
+    pub engine: crate::engine::Engine,
+    #[serde(default)]
     pub network: crate::hub::Network,
     #[serde(default)]
     pub backend: Backend,
@@ -234,6 +236,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            engine: Default::default(),
             network: Default::default(),
             backend: Backend::default(),
             model_path: String::new(),

@@ -1,3 +1,4 @@
+use crate::engine::{Engine, PLE_Q4, PLE_Q8, STRATA_REPO, is_ple};
 use crate::settings::{Settings, save_json};
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -179,8 +180,10 @@ impl File {
     }
     fn validate(&self) -> Result<()> {
         ensure!(
-            safe_path(&self.name) && self.name.to_ascii_lowercase().ends_with(".gguf"),
-            "不支持的 GGUF 路径：{}",
+            safe_path(&self.name)
+                && (self.name.to_ascii_lowercase().ends_with(".gguf")
+                    || Engine::Strata.accepts(Path::new(&self.name))),
+            "不支持的模型路径：{}",
             self.name
         );
         ensure!(
@@ -286,7 +289,13 @@ impl Repo {
             .filter(|(_, files)| files[0].name.to_ascii_uppercase().contains('Q'))
             .map(|(i, _)| i)
     }
-    fn parse(provider: Provider, id: String, rev: String, rows: &[Value]) -> Result<Self> {
+    fn parse(
+        engine: Engine,
+        provider: Provider,
+        id: String,
+        rev: String,
+        rows: &[Value],
+    ) -> Result<Self> {
         ensure!(
             valid_repo(&id) && revision(&rev),
             "仓库或版本无效，无法固定下载版本"
@@ -300,15 +309,21 @@ impl Repo {
             skipped: 0,
         };
         let mut groups = std::collections::BTreeMap::new();
+        let mut components = Vec::new();
         for row in rows {
             let (name, size, hash) = match provider {
                 Provider::HuggingFace => (&row["rfilename"], &row["size"], &row["lfs"]["sha256"]),
                 Provider::ModelScope => (&row["Path"], &row["Size"], &row["Sha256"]),
             };
-            let Some(name) = name
-                .as_str()
-                .filter(|n| n.to_ascii_lowercase().ends_with(".gguf"))
-            else {
+            let Some(name) = name.as_str().filter(|n| match engine {
+                Engine::Llama => n.to_ascii_lowercase().ends_with(".gguf") && !is_ple(n),
+                Engine::Strata => {
+                    Engine::Strata.accepts(Path::new(n))
+                        || Path::new(n).file_name().is_some_and(|s| {
+                            s.eq_ignore_ascii_case(PLE_Q4) || s.eq_ignore_ascii_case(PLE_Q8)
+                        })
+                }
+            }) else {
                 continue;
             };
             let file = File {
@@ -320,7 +335,9 @@ impl Repo {
                 repo.skipped += 1;
                 continue;
             }
-            if let Some((key, _, n)) = shard(name) {
+            if engine == Engine::Strata && is_ple(name) {
+                components.push(file);
+            } else if let Some((key, _, n)) = shard(name) {
                 groups.entry((key, n)).or_insert_with(Vec::new).push(file);
             } else if file.vision() {
                 repo.projectors.push(file);
@@ -340,6 +357,22 @@ impl Repo {
             } else {
                 repo.skipped += files.len();
             }
+        }
+        if engine == Engine::Strata {
+            components.sort_by_key(|f| !f.name.to_ascii_lowercase().ends_with("ple-q4.gguf"));
+            repo.variants.retain_mut(|files| {
+                if let Some(ple) = components.iter().find(|p| paired_ple(&files[0], p)) {
+                    files.push(ple.clone());
+                    true
+                } else {
+                    repo.skipped += 1;
+                    false
+                }
+            });
+            ensure!(
+                !repo.variants.is_empty(),
+                "没有支持的 Qwen4 Compact、Balanced 或 Ultra 主模型与同目录 PLE 组件，请检查版本和 SHA-256。"
+            );
         }
         ensure!(
             !repo.variants.is_empty(),
@@ -375,6 +408,7 @@ fn lookup(
     host: &str,
     provider: Provider,
     query: &str,
+    engine: Engine,
 ) -> Result<Catalog> {
     let hf = provider == Provider::HuggingFace;
     if valid_repo(query) {
@@ -391,6 +425,7 @@ fn lookup(
                 "仓库 ID 不匹配"
             );
             Repo::parse(
+                engine,
                 provider,
                 query.into(),
                 info["sha"].as_str().context("缺少版本号")?.into(),
@@ -413,6 +448,7 @@ fn lookup(
                 Url::parse(&format!("{api}/repo/files?Revision={rev}&Recursive=true"))?,
             )?;
             Repo::parse(
+                engine,
                 provider,
                 query.into(),
                 rev.into(),
@@ -429,16 +465,22 @@ fn lookup(
             "openapi/v1/models"
         }
     ))?;
-    url.query_pairs_mut().append_pair("search", query);
+    let term = if engine == Engine::Strata && !query.to_ascii_lowercase().contains("strata") {
+        format!("{query}-Strata")
+    } else {
+        query.to_owned()
+    };
+    url.query_pairs_mut().append_pair("search", &term);
+    if engine == Engine::Llama {
+        url.query_pairs_mut()
+            .append_pair(if hf { "filter" } else { "filter.library" }, "gguf");
+    }
     if hf {
         url.query_pairs_mut()
-            .append_pair("filter", "gguf")
             .append_pair("sort", "downloads")
             .append_pair("limit", "50");
     } else {
-        url.query_pairs_mut()
-            .append_pair("filter.library", "gguf")
-            .append_pair("page_size", "50");
+        url.query_pairs_mut().append_pair("page_size", "50");
     }
     let data = get(client, url)?;
     let rows = if hf { &data } else { &data["data"]["models"] };
@@ -449,6 +491,7 @@ fn lookup(
         .filter(|r| r["private"] != true && r["gated"] != true)
         .filter_map(|r| r["id"].as_str())
         .filter(|id| valid_repo(id))
+        .filter(|id| id.to_ascii_lowercase().contains("strata") == (engine == Engine::Strata))
         .take(50)
         .map(String::from)
         .collect();
@@ -492,7 +535,8 @@ pub fn discover(s: &Settings, provider: Provider, raw: &str) -> Result<(Catalog,
     let key = format!(
         "{:x}",
         Sha256::digest(format!(
-            "{provider:?}:{:?}:{query}",
+            "{:?}:{provider:?}:{:?}:{query}",
+            s.engine,
             s.network.hosts(provider)
         ))
     );
@@ -516,7 +560,7 @@ fn discover_cached(
                 if proxy.is_empty() { "直连" } else { "代理" }
             );
             match crate::install::client(proxy)
-                .and_then(|client| lookup(&client, host, provider, &query))
+                .and_then(|client| lookup(&client, host, provider, &query, s.engine))
             {
                 Ok(data) => {
                     let mut status = format!("{route} · {query}");
@@ -537,7 +581,14 @@ fn discover_cached(
                 repo.provider == provider
                     && repo.id == query
                     && revision(&repo.revision)
-                    && repo.variants.iter().all(|files| !files.is_empty()),
+                    && !repo.variants.is_empty()
+                    && repo.variants.iter().all(|files| {
+                        files
+                            .first()
+                            .is_some_and(|f| s.engine.accepts(Path::new(&f.name)))
+                            && (s.engine != Engine::Strata
+                                || (files.len() == 2 && paired_ple(&files[0], &files[1])))
+                    }),
                 "无效的仓库缓存"
             );
         }
@@ -577,6 +628,14 @@ pub fn download_url(
     Ok(url.into())
 }
 
+fn paired_ple(main: &File, ple: &File) -> bool {
+    let path = Path::new(&ple.name);
+    path.parent() == Path::new(&main.name).parent()
+        && path
+            .file_name()
+            .is_some_and(|s| s.eq_ignore_ascii_case(PLE_Q4) || s.eq_ignore_ascii_case(PLE_Q8))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Plan {
     pub provider: Provider,
@@ -596,7 +655,22 @@ impl Plan {
             "缺少模型权重"
         );
         let mut names = std::collections::HashSet::new();
-        let weights = self.files.len() - usize::from(self.files.last().is_some_and(File::vision));
+        let strata = Engine::Strata.accepts(Path::new(&self.files[0].name));
+        if strata {
+            ensure!(
+                self.files.len() == 2 && paired_ple(&self.files[0], &self.files[1]),
+                "Strata 下载计划必须包含对应的 PLE 组件"
+            );
+        } else {
+            ensure!(
+                self.files
+                    .iter()
+                    .all(|f| f.name.to_ascii_lowercase().ends_with(".gguf")),
+                "GGUF 下载计划不能混入其他格式"
+            );
+        }
+        let weights =
+            self.files.len() - usize::from(strata || self.files.last().is_some_and(File::vision));
         let first = shard(&self.files[0].name);
         for (i, file) in self.files[..weights].iter().enumerate() {
             ensure!(
@@ -719,8 +793,12 @@ pub fn test_routes(settings: &Settings) -> String {
                 let result = (|| -> Result<String> {
                     let c = crate::install::client(proxy)?;
                     let now = std::time::Instant::now();
-                    let search = lookup(&c, host, provider, "Qwen3-8B");
-                    let details = lookup(&c, host, provider, "Qwen/Qwen3-8B-GGUF");
+                    let (term, repo) = match settings.engine {
+                        Engine::Llama => ("Qwen3-8B", "Qwen/Qwen3-8B-GGUF"),
+                        Engine::Strata => ("Qwen4-35B-A3B", STRATA_REPO),
+                    };
+                    let search = lookup(&c, host, provider, term, settings.engine);
+                    let details = lookup(&c, host, provider, repo, settings.engine);
                     Ok(format!(
                         "搜索 {} · 文件清单 {} · {} ms",
                         if search.is_ok() { "✓" } else { "×" },
@@ -736,6 +814,20 @@ pub fn test_routes(settings: &Settings) -> String {
             }
             for proxy in settings.network.proxies(&settings.download_proxy, false) {
                 let result = (|| -> Result<f64> {
+                    if settings.engine == Engine::Strata {
+                        let c = crate::install::client(proxy)?;
+                        let Catalog::Details(repo) =
+                            lookup(&c, host, provider, STRATA_REPO, settings.engine)?
+                        else {
+                            bail!("未找到 Strata 仓库");
+                        };
+                        let file = &repo.variants[0][0];
+                        return crate::install::probe(
+                            &c,
+                            &download_url(host, provider, &repo.id, &repo.revision, &file.name)?,
+                            file.size,
+                        );
+                    }
                     let revision = if provider == Provider::HuggingFace {
                         "f982a07559d4a2f6c8744d840bf6fccab30eea96"
                     } else {
@@ -852,9 +944,85 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn catalog_separates_strata_weights_from_gguf_and_components() -> Result<()> {
+        let file = |name: &str| json!({"Path":name,"Size":100,"Sha256":"a".repeat(64)});
+        let rows = [
+            file("Qwen4-35B-A3B-Compact.strata"),
+            file("Qwen4-35B-A3B-MTP.strata"),
+            file("Qwen4-35B-A3B-Vision.strata"),
+            file("other/Qwen4-35B-A3B-Ultra.strata"),
+            file(PLE_Q8),
+            file(PLE_Q4),
+            file("local.gguf"),
+        ];
+        let parse = |engine| {
+            Repo::parse(
+                engine,
+                Provider::ModelScope,
+                STRATA_REPO.into(),
+                "a".repeat(40),
+                &rows,
+            )
+        };
+        let llama = parse(Engine::Llama)?;
+        assert_eq!(llama.variants.len(), 1);
+        assert_eq!(llama.variants[0][0].name, "local.gguf");
+        let repo = parse(Engine::Strata)?;
+        assert_eq!(repo.variants.len(), 1);
+        assert_eq!(repo.variants[0][0].name, "Qwen4-35B-A3B-Compact.strata");
+        assert_eq!(repo.variants[0][1].name, PLE_Q4);
+        let temp = tempfile::tempdir()?;
+        let mut plan = Plan {
+            provider: repo.provider,
+            id: repo.id,
+            revision: repo.revision,
+            root: temp.path().into(),
+            files: repo.variants[0].clone(),
+        };
+        assert_eq!(plan.validate()?, 200);
+        plan.files[1].name = format!("other/{PLE_Q4}");
+        assert!(plan.validate().is_err());
+        plan.files.pop();
+        assert!(plan.validate().is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "queries ModelScope and reads the first 512 KiB of each Strata file"]
+    fn live_strata_catalog() -> Result<()> {
+        let client = crate::install::client("")?;
+        let provider = Provider::ModelScope;
+        let Catalog::Results(_, ids) = lookup(&client, MS, provider, "Qwen4", Engine::Strata)?
+        else {
+            bail!("expected results")
+        };
+        ensure!(
+            ids.iter().any(|id| id == STRATA_REPO),
+            "未找到 Qwen4 Strata"
+        );
+        let Catalog::Details(repo) = lookup(&client, MS, provider, STRATA_REPO, Engine::Strata)?
+        else {
+            bail!("expected details")
+        };
+        for files in &repo.variants {
+            ensure!(
+                files.len() == 2 && paired_ple(&files[0], &files[1]),
+                "错误的 Strata 文件组合"
+            );
+            println!("{} + {}", files[0].name, files[1].name);
+        }
+        for file in &repo.variants[0] {
+            let url = download_url(MS, provider, &repo.id, &repo.revision, &file.name)?;
+            crate::install::probe(&client, &url, file.size)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn arbitrary_sizes_shards_and_vision_are_separate() -> Result<()> {
         let file = |name: &str| json!({"rfilename":name,"size":30_000_000_000u64,"lfs":{"sha256":"a".repeat(64)}});
         let repo = Repo::parse(
+            Engine::Llama,
             Provider::HuggingFace,
             "user/test-120B".into(),
             "b".repeat(40),
@@ -903,6 +1071,7 @@ mod tests {
     #[test]
     fn modelscope_uses_its_own_paths_and_checksum() -> Result<()> {
         let repo = Repo::parse(
+            Engine::Llama,
             Provider::ModelScope,
             "org/model".into(),
             "a".repeat(40),
@@ -919,12 +1088,18 @@ mod tests {
     fn live_catalog() -> Result<()> {
         let client = crate::install::client("")?;
         for (provider, host) in [(Provider::HuggingFace, HF), (Provider::ModelScope, MS)] {
-            let Catalog::Results(_, ids) = lookup(&client, host, provider, "Qwen3")? else {
+            let Catalog::Results(_, ids) = lookup(&client, host, provider, "Qwen3", Engine::Llama)?
+            else {
                 bail!("expected results")
             };
             ensure!(!ids.is_empty(), "没有搜索结果");
-            let Catalog::Details(repo) =
-                lookup(&client, host, provider, "unsloth/Qwen3.5-9B-GGUF")?
+            let Catalog::Details(repo) = lookup(
+                &client,
+                host,
+                provider,
+                "unsloth/Qwen3.5-9B-GGUF",
+                Engine::Llama,
+            )?
             else {
                 bail!("expected files")
             };
@@ -942,6 +1117,7 @@ mod tests {
             HF,
             Provider::HuggingFace,
             "aladar/llama-2-tiny-random-GGUF",
+            Engine::Llama,
         )?
         else {
             bail!("expected file")

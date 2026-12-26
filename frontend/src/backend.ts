@@ -1,12 +1,13 @@
 import { Channel, invoke, isTauri } from '@tauri-apps/api/core'
 import { samePath } from './paths'
+import type { Engine } from './settings'
 
 export type Connection = { port: number; model: string; vision: boolean }
 export type ChatInput = { role: 'user' | 'assistant'; content: string; images?: string[] }
 export type InferenceOptions = { temperature: number; topP: number; maxTokens: number }
-export type StartOptions = { enginePath: string; modelPath: string; projectorPath: string; backend: 'CPU' | 'OpenCL' | 'Vulkan'; context: number; threads: number; layers: number }
+export type StartOptions = { engine: Engine; enginePath: string; modelPath: string; projectorPath: string; backend: 'CPU' | 'OpenCL' | 'Vulkan'; context: number; threads: number; layers: number }
 export type LocalModel = { path: string; name: string; size: number; projectorPath: string | null }
-export type NetworkOptions = { modelProxy: string; proxyMode: string; route: string; mirrors: string; modelDirectory: string }
+export type NetworkOptions = { engine: Engine; modelProxy: string; proxyMode: string; route: string; mirrors: string; modelDirectory: string }
 export type ModelFile = { name: string; size: number; hash: string }
 export type ModelRepo = { provider: 'HuggingFace' | 'ModelScope'; id: string; revision: string; variants: ModelFile[][]; projectors: ModelFile[]; skipped: number }
 export type Catalog = { Results: [string, string[]] } | { Details: ModelRepo }
@@ -77,12 +78,12 @@ export const resolveAgentApproval = (requestId: string, approvalId: string, appr
   invoke('resolve_agent_approval', { requestId, approvalId, approved })
 
 export const defaultEngine = (): Promise<string> => invoke('default_engine')
-export const chooseFile = (kind: 'engine' | 'model'): Promise<string | null> => invoke('choose_file', { kind })
+export const chooseFile = (kind: 'engine' | 'model' | 'strata'): Promise<string | null> => invoke('choose_file', { kind })
 export const chooseDirectory = (): Promise<string | null> => invoke('choose_directory')
-export const listModels = (directory: string): Promise<LocalModel[]> => invoke('list_models', { directory })
-export const registerModel = (path: string, restore = true): Promise<boolean> => invoke('register_model', { path, restore })
+export const listModels = (directory: string, engine: Engine): Promise<LocalModel[]> => invoke('list_models', { directory, engine })
+export const registerModel = (path: string, engine: Engine, restore = true): Promise<boolean> => invoke('register_model', { path, engine, restore })
 export const setModelProjector = (path: string, projector: string): Promise<void> => invoke('set_model_projector', { path, projector })
-export const runtimeLog = (): Promise<string> => invoke('runtime_log')
+export const runtimeLog = (engine: Engine): Promise<string> => invoke('runtime_log', { engine })
 export const startModel = (options: StartOptions): Promise<Connection> => invoke('start_model', { options })
 export const stopModel = (): Promise<void> => invoke('stop_model')
 
@@ -119,7 +120,7 @@ export const testModelRoutes = (options: NetworkOptions): Promise<string> => inv
 export const downloadEngine = (backend: string, options: NetworkOptions): Promise<string> => invoke('download_engine', { backend, options })
 export const previewModelRemoval = (path: string, directory: string): Promise<RemovalPreview> => invoke('preview_model_removal', { path, directory })
 export const removeModel = (path: string, directory: string, expected: string): Promise<RemovalPreview> => invoke('remove_model', { path, directory, expected })
-export const downloadTasks = (): Promise<[DownloadTask[], string]> => invoke('download_tasks')
+export const downloadTasks = (engine: Engine): Promise<[DownloadTask[], string]> => invoke('download_tasks', { engine })
 export const enqueueDownload = (id: string, repo: ModelRepo, variant: number, projector: number | null, options: NetworkOptions): Promise<void> => invoke('enqueue_download', { id, repo, variant, projector, options })
 export const controlDownload = (id: string, action: 'pause' | 'cancel' | 'resume' | 'remove', options: NetworkOptions): Promise<void> => invoke('control_download', { id, action, options })
 

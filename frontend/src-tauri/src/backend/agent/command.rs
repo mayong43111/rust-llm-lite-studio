@@ -117,11 +117,11 @@ impl Attributes {
     }
 }
 
-struct Process {
+pub(crate) struct JobProcess {
     job: OwnedHandle,
     process: OwnedHandle,
 }
-impl Process {
+impl JobProcess {
     fn start(command: &str, directory: &Path) -> Result<(Self, File), String> {
         let system = std::env::var_os("SystemRoot").ok_or("无法找到 Windows 系统目录。")?;
         let executable =
@@ -129,6 +129,21 @@ impl Process {
         if !executable.is_file() {
             return Err("未找到系统 PowerShell。".into());
         }
+        let script =
+            format!("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new();\n{command}");
+        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let args = format!(
+            "-NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
+            STANDARD.encode(bytes)
+        );
+        Self::spawn(&executable, &args, directory)
+    }
+
+    pub(crate) fn spawn(
+        executable: &Path,
+        args: &str,
+        directory: &Path,
+    ) -> Result<(Self, File), String> {
         let (output_read, output_write) = pipe()?;
         let (input_read, input_write) = pipe()?;
         if unsafe { SetHandleInformation(raw(&output_read), HANDLE_FLAG_INHERIT, 0) } == FALSE {
@@ -161,14 +176,7 @@ impl Process {
         startup.StartupInfo.hStdOutput = raw(&output_write);
         startup.StartupInfo.hStdError = raw(&output_write);
         startup.lpAttributeList = attributes.list;
-        let script =
-            format!("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new();\n{command}");
-        let bytes: Vec<u8> = script.encode_utf16().flat_map(u16::to_le_bytes).collect();
-        let line = format!(
-            "\"{}\" -NoLogo -NoProfile -NonInteractive -EncodedCommand {}",
-            executable.display(),
-            STANDARD.encode(bytes)
-        );
+        let line = format!("\"{}\" {args}", executable.display());
         let mut line = wide(OsStr::new(&line));
         let exe = wide(executable.as_os_str());
         let cwd = wide(directory.as_os_str());
@@ -188,7 +196,7 @@ impl Process {
             )
         } == FALSE
         {
-            return Err(last_error("启动 PowerShell 失败"));
+            return Err(last_error(&format!("启动 {} 失败", executable.display())));
         }
         let process = handle(info.hProcess, "获取命令进程失败")?;
         let thread = handle(info.hThread, "获取命令线程失败")?;
@@ -204,6 +212,29 @@ impl Process {
         drop(thread);
         Ok((Self { job, process }, File::from(output_read)))
     }
+
+    pub(crate) fn try_wait(&self) -> Result<Option<u32>, String> {
+        match unsafe { winapi::um::synchapi::WaitForSingleObject(raw(&self.process), 0) } {
+            0 => {
+                let mut code = 0;
+                if unsafe { GetExitCodeProcess(raw(&self.process), &mut code) } == FALSE {
+                    return Err(last_error("读取命令状态失败"));
+                }
+                Ok(Some(code))
+            }
+            258 => Ok(None),
+            _ => Err(last_error("等待命令进程失败")),
+        }
+    }
+
+    pub(crate) fn stop(self) -> Result<(), String> {
+        drop(self.job);
+        match unsafe { winapi::um::synchapi::WaitForSingleObject(raw(&self.process), 5000) } {
+            0 => Ok(()),
+            258 => Err("等待模型进程退出超时。".into()),
+            _ => Err(last_error("等待模型进程退出失败")),
+        }
+    }
 }
 
 pub(super) async fn run(command: &str, directory: &Path) -> Result<String, String> {
@@ -212,7 +243,7 @@ pub(super) async fn run(command: &str, directory: &Path) -> Result<String, Strin
     if !current.is_dir() {
         return Err("工作目录不是文件夹。".into());
     }
-    let (process, mut output) = Process::start(command, &current)?;
+    let (process, mut output) = JobProcess::start(command, &current)?;
     let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let result = (|| -> Result<(Vec<u8>, bool), String> {
@@ -236,24 +267,15 @@ pub(super) async fn run(command: &str, directory: &Path) -> Result<String, Strin
     });
     let start = Instant::now();
     let exit_code = loop {
-        let state = unsafe { winapi::um::synchapi::WaitForSingleObject(raw(&process.process), 0) };
-        if state == 0 {
-            let mut code = 0u32;
-            if unsafe { GetExitCodeProcess(raw(&process.process), &mut code) } == FALSE {
-                return Err(last_error("读取命令状态失败"));
-            }
+        if let Some(code) = process.try_wait()? {
             break code;
-        }
-        if state != 258 {
-            return Err(last_error("等待命令进程失败"));
         }
         if start.elapsed() >= TIME_LIMIT {
             return Err("命令超过 60 秒，已停止进程组。".into());
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
-    drop(process.job);
-    drop(process.process);
+    drop(process);
     let (bytes, truncated) = tokio::time::timeout(Duration::from_secs(3), receiver)
         .await
         .map_err(|_| "读取命令输出超时。")?

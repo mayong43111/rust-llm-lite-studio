@@ -1,3 +1,4 @@
+use crate::engine::Engine;
 use crate::{hub, install, settings};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -14,6 +15,8 @@ pub(crate) static LIBRARY_LOCK: Mutex<()> = Mutex::new(());
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NetworkOptions {
+    #[serde(default)]
+    engine: Engine,
     model_proxy: String,
     proxy_mode: String,
     route: String,
@@ -37,6 +40,7 @@ fn network_settings(options: &NetworkOptions) -> Result<settings::Settings, Stri
         _ => return Err("模型访问线路无效。".into()),
     };
     let mut settings = settings::Settings::default();
+    settings.engine = options.engine;
     settings.network = hub::Network {
         route,
         proxy_mode,
@@ -90,6 +94,9 @@ pub async fn test_model_routes(options: NetworkOptions) -> Result<String, String
 
 #[tauri::command]
 pub async fn download_engine(backend: String, options: NetworkOptions) -> Result<String, String> {
+    if options.engine != Engine::Llama {
+        return Err("Strata 请使用本机安装的运行环境。".into());
+    }
     let settings = network_settings(&options)?;
     let backend = match backend.as_str() {
         "CPU" => settings::Backend::Cpu,
@@ -219,16 +226,17 @@ fn launch_worker(manager: Arc<Mutex<Inner>>) {
                 let _guard = LIBRARY_LOCK.lock().map_err(|_| "模型库状态不可用。")?;
                 let mut library =
                     hub::Library::load().map_err(|error| format!("读取模型库失败：{error:#}"))?;
-                if !library
+                let model = task.0.plan.model();
+                library
+                    .hidden
+                    .retain(|path| !hub::removal::same(path, &model));
+                library
                     .installed
-                    .iter()
-                    .any(|plan| plan.model() == task.0.plan.model())
-                {
-                    library.installed.push(task.0.plan.clone());
-                    library
-                        .save()
-                        .map_err(|error| format!("模型已下载，但保存模型库失败：{error:#}"))?;
-                }
+                    .retain(|plan| !hub::removal::same(&plan.model(), &model));
+                library.installed.push(task.0.plan.clone());
+                library
+                    .save()
+                    .map_err(|error| format!("模型已下载，但保存模型库失败：{error:#}"))?;
                 Ok(())
             });
             let Ok(mut inner) = manager.lock() else {
@@ -275,15 +283,16 @@ fn removal(
     downloads: &Downloads,
     expected: Option<&str>,
 ) -> Result<RemovalPreview, String> {
-    let models = crate::runtime::list_models(directory.to_owned())?;
     let path = fs::canonicalize(path).map_err(|error| format!("无法读取模型：{error}"))?;
-    if !path.is_file()
-        || !path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-    {
-        return Err("请选择本地 GGUF 模型。".into());
+    let engine = if Engine::Strata.accepts(&path) {
+        Engine::Strata
+    } else {
+        Engine::Llama
+    };
+    if !path.is_file() || !engine.accepts(&path) {
+        return Err("请选择有效的本地主模型。".into());
     }
+    let models = crate::runtime::list_models(directory.to_owned(), engine)?;
     let transition = backend.transition()?;
     let active = transition.model_path()?;
     let mut tasks = downloads.inner.lock().map_err(|_| "下载状态不可用。")?;
@@ -355,10 +364,21 @@ fn ensure_worker(inner: &mut Inner, manager: Arc<Mutex<Inner>>) {
 }
 
 #[tauri::command]
-pub fn download_tasks(downloads: State<'_, Downloads>) -> Result<(Vec<Task>, String), String> {
+pub fn download_tasks(
+    engine: Engine,
+    downloads: State<'_, Downloads>,
+) -> Result<(Vec<Task>, String), String> {
     let mut inner = downloads.inner.lock().map_err(|_| "下载状态不可用。")?;
     load(&mut inner)?;
-    Ok((inner.tasks.clone(), inner.error.clone()))
+    Ok((
+        inner
+            .tasks
+            .iter()
+            .filter(|task| task.options.engine == engine)
+            .cloned()
+            .collect(),
+        inner.error.clone(),
+    ))
 }
 
 #[tauri::command]
@@ -388,6 +408,11 @@ pub fn enqueue_download(
         files,
     };
     plan.validate().map_err(|error| format!("{error:#}"))?;
+    if !options.engine.accepts(&plan.model())
+        || (options.engine == Engine::Strata && projector.is_some())
+    {
+        return Err("下载内容与当前引擎不匹配，请重新搜索。".into());
+    }
     let mut inner = downloads.inner.lock().map_err(|_| "下载状态不可用。")?;
     load(&mut inner)?;
     if inner.tasks.iter().any(|task| {
@@ -430,6 +455,12 @@ pub fn control_download(
         .position(|task| task.id == id)
         .ok_or("下载任务不存在。")?;
     let state = inner.tasks[index].state.as_str();
+    if inner.tasks[index].options.engine != options.engine {
+        return Err("请切换到该下载任务所属的引擎。".into());
+    }
+    if action == "resume" && !options.engine.accepts(&inner.tasks[index].plan.model()) {
+        return Err("旧任务不是当前引擎支持的主模型，请重新搜索并下载。".into());
+    }
     match action.as_str() {
         "pause" | "cancel" if state == "running" => {
             if let Some((active, stop)) = &inner.active {
@@ -476,6 +507,7 @@ mod tests {
 
     fn options() -> NetworkOptions {
         NetworkOptions {
+            engine: Engine::Llama,
             model_proxy: String::new(),
             proxy_mode: "全部直连".into(),
             route: "自动选择".into(),

@@ -1,4 +1,7 @@
-use crate::backend::{Backend, Connection};
+mod strata;
+
+use crate::backend::{Backend, Connection, agent::JobProcess};
+use crate::engine::Engine;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::VecDeque,
@@ -16,27 +19,32 @@ const LOG_LIMIT: usize = 64 * 1024;
 
 #[derive(Default)]
 pub struct Runtime {
-    child: Mutex<Option<Child>>,
+    child: Mutex<Option<ModelProcess>>,
+    log_engine: Mutex<Option<Engine>>,
     log: Arc<Mutex<VecDeque<u8>>>,
+}
+
+enum ModelProcess {
+    Llama(Child),
+    Strata(JobProcess, tempfile::TempPath),
+}
+
+impl ModelProcess {
+    fn try_wait(&mut self) -> Result<Option<String>, String> {
+        match self {
+            Self::Llama(child) => child
+                .try_wait()
+                .map(|status| status.map(|s| s.to_string()))
+                .map_err(|error| format!("检查模型进程失败：{error}")),
+            Self::Strata(job, _) => Ok(job.try_wait()?.map(|code| code.to_string())),
+        }
+    }
 }
 
 impl Drop for Runtime {
     fn drop(&mut self) {
-        if let Ok(child) = self.child.get_mut()
-            && let Some(mut child) = child.take()
-        {
-            match child.try_wait() {
-                Ok(None) => {
-                    if let Err(error) = child.kill() {
-                        eprintln!("停止模型进程失败：{error}");
-                    }
-                }
-                Ok(Some(_)) => {}
-                Err(error) => eprintln!("检查模型进程失败：{error}"),
-            }
-            if let Err(error) = child.wait() {
-                eprintln!("等待模型进程退出失败：{error}");
-            }
+        if let Err(error) = stop_owned(self) {
+            eprintln!("清理模型进程失败：{error}");
         }
     }
 }
@@ -68,6 +76,7 @@ pub struct LocalModel {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct StartOptions {
+    engine: Engine,
     engine_path: String,
     model_path: String,
     projector_path: String,
@@ -86,13 +95,18 @@ fn validate_file(path: &str, extension: &str) -> Result<PathBuf, String> {
     {
         return Err(format!("请选择有效的 {extension} 文件。"));
     }
-    if extension == "gguf" {
-        let mut magic = [0; 4];
+    if matches!(extension, "gguf" | "strata") {
+        let expected: &[u8] = if extension == "gguf" {
+            b"GGUF"
+        } else {
+            b"STRATA\0"
+        };
+        let mut magic = vec![0; expected.len()];
         File::open(&path)
             .and_then(|mut file| file.read_exact(&mut magic))
             .map_err(|error| format!("无法读取模型文件：{error}"))?;
-        if &magic != b"GGUF" {
-            return Err("模型文件不是有效的 GGUF。".into());
+        if magic != expected {
+            return Err(format!("模型文件不是有效的 {extension}。"));
         }
     }
     Ok(path)
@@ -128,7 +142,7 @@ fn capture(reader: impl Read + Send + 'static, log: Arc<Mutex<VecDeque<u8>>>) {
 
 fn stop_owned(runtime: &Runtime) -> Result<(), String> {
     let mut slot = runtime.child.lock().map_err(|_| "模型进程状态不可用。")?;
-    if let Some(child) = slot.as_mut() {
+    if let Some(ModelProcess::Llama(child)) = slot.as_mut() {
         if child
             .try_wait()
             .map_err(|error| format!("检查模型进程失败：{error}"))?
@@ -142,7 +156,9 @@ fn stop_owned(runtime: &Runtime) -> Result<(), String> {
             .wait()
             .map_err(|error| format!("等待模型进程退出失败：{error}"))?;
     }
-    *slot = None;
+    if let Some(ModelProcess::Strata(job, _config)) = slot.take() {
+        job.stop()?;
+    }
     Ok(())
 }
 
@@ -176,6 +192,7 @@ pub async fn choose_file(kind: String) -> Result<Option<String>, String> {
     let dialog = rfd::AsyncFileDialog::new();
     let dialog = match kind.as_str() {
         "model" => dialog.add_filter("GGUF", &["gguf"]),
+        "strata" => dialog.add_filter("Strata", &["strata"]),
         "engine" => dialog.add_filter("llama-server", &["exe"]),
         _ => return Err("不支持的文件类型。".into()),
     };
@@ -195,12 +212,7 @@ pub async fn choose_directory() -> Option<String> {
 
 fn model_file(path: &str) -> Result<PathBuf, String> {
     let path = validate_file(path, "gguf")?;
-    let name = path
-        .file_name()
-        .ok_or("模型文件缺少名称。")?
-        .to_string_lossy();
-    if name.to_ascii_lowercase().contains("mmproj")
-        || crate::hub::shard(&name).is_some_and(|(_, index, _)| index != 1)
+    if !Engine::Llama.accepts(&path)
         || path
             .with_extension("gguf.aria2")
             .try_exists()
@@ -225,8 +237,17 @@ fn register_in(library: &mut crate::hub::Library, path: PathBuf, restore: bool) 
 }
 
 #[tauri::command]
-pub fn register_model(path: String, restore: bool) -> Result<bool, String> {
-    let path = model_file(&path)?;
+pub fn register_model(path: String, restore: bool, engine: Engine) -> Result<bool, String> {
+    let path = match engine {
+        Engine::Llama => model_file(&path)?,
+        Engine::Strata => {
+            let path = validate_file(&path, "strata")?;
+            if !engine.accepts(&path) || path.with_added_extension("aria2").exists() {
+                return Err("请选择完整的 Qwen4 Compact、Balanced 或 Ultra 主模型。".into());
+            }
+            path
+        }
+    };
     let _guard = crate::catalog::LIBRARY_LOCK
         .lock()
         .map_err(|_| "模型库状态不可用。")?;
@@ -273,14 +294,18 @@ pub fn set_model_projector(path: String, projector: String) -> Result<(), String
 }
 
 #[tauri::command]
-pub fn list_models(directory: String) -> Result<Vec<LocalModel>, String> {
+pub fn list_models(directory: String, engine: Engine) -> Result<Vec<LocalModel>, String> {
     let mut roots = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
         let local = PathBuf::from(local);
-        roots.push(local.join(r"Programs\Qwen3-OpenCL\models"));
+        if engine == Engine::Llama {
+            roots.push(local.join(r"Programs\Qwen3-OpenCL\models"));
+        }
         roots.push(local.join(r"Programs\LiteAssistant\models"));
     }
-    if let Some(home) = std::env::var_os("USERPROFILE") {
+    if engine == Engine::Llama
+        && let Some(home) = std::env::var_os("USERPROFILE")
+    {
         roots.push(PathBuf::from(home).join(r".lmstudio\models"));
     }
     if !directory.trim().is_empty() {
@@ -328,17 +353,8 @@ pub fn list_models(directory: String) -> Result<Vec<LocalModel>, String> {
                 }
                 pending.push(path);
             } else if kind.is_file()
-                && path
-                    .extension()
-                    .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
-                && !entry
-                    .file_name()
-                    .to_string_lossy()
-                    .to_ascii_lowercase()
-                    .contains("mmproj")
-                && crate::hub::shard(&entry.file_name().to_string_lossy())
-                    .is_none_or(|(_, index, _)| index == 1)
-                && !path.with_extension("gguf.aria2").exists()
+                && engine.accepts(&path)
+                && !path.with_added_extension("aria2").exists()
             {
                 let canonical = fs::canonicalize(&path)
                     .map_err(|error| format!("读取模型路径失败：{error}"))?;
@@ -353,12 +369,23 @@ pub fn list_models(directory: String) -> Result<Vec<LocalModel>, String> {
         .keys()
         .cloned()
         .chain(library.installed.iter().map(crate::hub::Plan::model))
+        .filter(|path| engine.accepts(path) && !path.with_added_extension("aria2").exists())
     {
         match fs::canonicalize(&path) {
             Ok(path) if path.is_file() => paths.push(path),
             Ok(_) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(format!("读取模型路径失败：{error}")),
+        }
+    }
+    if engine == Engine::Strata {
+        for preset in strata::presets()? {
+            if preset.model.is_file()
+                && engine.accepts(&preset.model)
+                && !preset.model.with_added_extension("aria2").exists()
+            {
+                paths.push(validate_file(&preset.model.to_string_lossy(), "strata")?);
+            }
         }
     }
     paths.sort_by_cached_key(|path| path.to_string_lossy().to_lowercase());
@@ -389,7 +416,10 @@ pub fn list_models(directory: String) -> Result<Vec<LocalModel>, String> {
 }
 
 #[tauri::command]
-pub fn runtime_log(runtime: State<'_, Runtime>) -> Result<String, String> {
+pub fn runtime_log(runtime: State<'_, Runtime>, engine: Engine) -> Result<String, String> {
+    if *runtime.log_engine.lock().map_err(|_| "模型日志不可用。")? != Some(engine) {
+        return Ok(String::new());
+    }
     let log = runtime.log.lock().map_err(|_| "无法读取模型日志。")?;
     Ok(String::from_utf8_lossy(&log.iter().copied().collect::<Vec<_>>()).into_owned())
 }
@@ -416,12 +446,77 @@ async fn start_managed(
     backend: &Backend,
 ) -> Result<Connection, String> {
     if !(512..=1_048_576).contains(&options.context)
-        || !(1..=256).contains(&options.threads)
-        || options.layers > 999
-        || !["CPU", "OpenCL", "Vulkan"].contains(&options.backend.as_str())
+        || (options.engine == Engine::Llama
+            && (!(1..=256).contains(&options.threads)
+                || options.layers > 999
+                || !["CPU", "OpenCL", "Vulkan"].contains(&options.backend.as_str())))
     {
         return Err("引擎启动参数无效。".into());
     }
+    enum Launch {
+        Llama(Command),
+        Strata(strata::Preset),
+    }
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .map_err(|error| format!("无法分配模型端口：{error}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|error| format!("无法读取模型端口：{error}"))?
+        .port();
+    let (model, launch) = match options.engine {
+        Engine::Strata => {
+            let model = validate_file(&options.model_path, "strata")?;
+            let preset = strata::Preset::select(&model, options.context)?;
+            (model, Launch::Strata(preset))
+        }
+        Engine::Llama => {
+            let model = model_file(&options.model_path)?;
+            let command = llama_command(&options, &model, port)?;
+            (model, Launch::Llama(command))
+        }
+    };
+    let transition = backend.transition()?;
+    stop_owned(runtime)?;
+    transition.clear()?;
+    runtime.log.lock().map_err(|_| "模型日志不可用。")?.clear();
+    *runtime.log_engine.lock().map_err(|_| "模型日志不可用。")? = Some(options.engine);
+    drop(listener);
+    let child = match launch {
+        Launch::Strata(preset) => {
+            let (job, output, config) = preset.spawn(port)?;
+            capture(output, runtime.log.clone());
+            ModelProcess::Strata(job, config)
+        }
+        Launch::Llama(mut command) => {
+            let mut child = command
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| format!("启动模型引擎失败：{error}"))?;
+            if let Some(stdout) = child.stdout.take() {
+                capture(stdout, runtime.log.clone());
+            }
+            if let Some(stderr) = child.stderr.take() {
+                capture(stderr, runtime.log.clone());
+            }
+            ModelProcess::Llama(child)
+        }
+    };
+    let attempts = if matches!(child, ModelProcess::Strata(..)) {
+        300
+    } else {
+        180
+    };
+    *runtime.child.lock().map_err(|_| "模型进程状态不可用。")? = Some(child);
+    wait_for_model(runtime, transition, port, &model, attempts).await
+}
+
+fn llama_command(
+    options: &StartOptions,
+    model: &std::path::Path,
+    port: u16,
+) -> Result<Command, String> {
     let engine = validate_file(&options.engine_path, "exe")?;
     if !engine
         .file_name()
@@ -429,28 +524,16 @@ async fn start_managed(
     {
         return Err("请选择 llama-server.exe。".into());
     }
-    let model = validate_file(&options.model_path, "gguf")?;
     let projector = if options.projector_path.trim().is_empty() {
         let library =
             crate::hub::Library::load().map_err(|error| format!("读取模型库失败：{error:#}"))?;
         library
-            .projector(&model)
+            .projector(model)
             .map(|path| validate_file(&path.to_string_lossy(), "gguf"))
             .transpose()?
     } else {
         Some(validate_file(&options.projector_path, "gguf")?)
     };
-    let transition = backend.transition()?;
-    stop_owned(runtime)?;
-    transition.clear()?;
-    runtime.log.lock().map_err(|_| "模型日志不可用。")?.clear();
-    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-        .map_err(|error| format!("无法分配模型端口：{error}"))?;
-    let port = listener
-        .local_addr()
-        .map_err(|error| format!("无法读取模型端口：{error}"))?
-        .port();
-    drop(listener);
     let mut command = Command::new(&engine);
     #[cfg(windows)]
     {
@@ -462,7 +545,7 @@ async fn start_managed(
         "OpenCL" => "GPUOpenCL",
         _ => "Vulkan0",
     };
-    command.arg("-m").arg(&model).args([
+    command.arg("-m").arg(model).args([
         "--offline",
         "--jinja",
         "--host",
@@ -488,19 +571,16 @@ async fn start_managed(
     if let Some(projector) = projector {
         command.arg("--mmproj").arg(projector);
     }
-    let mut child = command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|error| format!("启动模型引擎失败：{error}"))?;
-    if let Some(stdout) = child.stdout.take() {
-        capture(stdout, runtime.log.clone());
-    }
-    if let Some(stderr) = child.stderr.take() {
-        capture(stderr, runtime.log.clone());
-    }
-    *runtime.child.lock().map_err(|_| "模型进程状态不可用。")? = Some(child);
+    Ok(command)
+}
+
+async fn wait_for_model(
+    runtime: &Runtime,
+    transition: crate::backend::Transition<'_>,
+    port: u16,
+    model: &std::path::Path,
+    attempts: usize,
+) -> Result<Connection, String> {
     let mut starting = Starting {
         runtime,
         complete: false,
@@ -512,14 +592,11 @@ async fn start_managed(
         .build()
         .map_err(|error| format!("无法创建本地客户端：{error}"))?;
     let result = async {
-        for _ in 0..180 {
+        for _ in 0..attempts {
             {
                 let mut slot = runtime.child.lock().map_err(|_| "模型进程状态不可用。")?;
                 let child = slot.as_mut().ok_or("模型进程已停止。")?;
-                if let Some(status) = child
-                    .try_wait()
-                    .map_err(|error| format!("检查模型进程失败：{error}"))?
-                {
+                if let Some(status) = child.try_wait()? {
                     return Err(format!("模型进程已退出：{status}，请查看运行控制台。"));
                 }
             }
@@ -529,7 +606,7 @@ async fn start_managed(
                 .await
                 .is_ok_and(|response| response.status().is_success())
             {
-                return transition.attach(port, &model).await;
+                return transition.attach(port, model).await;
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
@@ -567,6 +644,27 @@ mod tests {
         assert!(validate_file("nonexistent.gguf", "gguf").is_err());
     }
 
+    #[tokio::test]
+    async fn mismatched_engine_never_starts_a_model() {
+        let dir = tempfile::tempdir().unwrap();
+        for (engine, file, required) in [
+            ("llama-server", "model.strata", "gguf"),
+            ("Strata", "model.gguf", "strata"),
+        ] {
+            let path = dir.path().join(file);
+            fs::write(&path, b"GGUF").unwrap();
+            let options = serde_json::from_value(serde_json::json!({
+                "engine": engine, "modelPath": path, "enginePath": "", "projectorPath": "",
+                "backend": "CPU", "context": 4096, "threads": 4, "layers": 0
+            }))
+            .unwrap();
+            let runtime = Runtime::default();
+            let result = start_managed(options, &runtime, &Backend::default()).await;
+            assert!(matches!(result, Err(message) if message.contains(required)));
+            assert!(runtime.child.lock().unwrap().is_none());
+        }
+    }
+
     #[test]
     fn registered_models_and_projectors_survive_roundtrip_and_explicit_readd() {
         let dir = tempfile::tempdir().unwrap();
@@ -597,17 +695,27 @@ mod tests {
         let runtime = Runtime::default();
         let backend = Backend::default();
         let options = StartOptions {
+            engine: if model_path.to_ascii_lowercase().ends_with(".strata") {
+                Engine::Strata
+            } else {
+                Engine::Llama
+            },
             engine_path,
             model_path,
             projector_path: String::new(),
             backend: "CPU".into(),
-            context: 512,
+            context: std::env::var("LITE_TEST_CONTEXT")
+                .map(|value| value.parse().expect("invalid LITE_TEST_CONTEXT"))
+                .unwrap_or(512),
             threads: 2,
             layers: 0,
         };
         let connection = start_managed(options, &runtime, &backend)
             .await
-            .expect("start model");
+            .unwrap_or_else(|e| {
+                let log = runtime.log.lock().unwrap().make_contiguous().to_vec();
+                panic!("{e}: {}", String::from_utf8_lossy(&log));
+            });
         assert!(connection.port > 0);
         let output = Arc::new(Mutex::new(String::new()));
         let target = output.clone();
@@ -637,5 +745,6 @@ mod tests {
         assert_eq!(result.expect("streaming inference"), "completed");
         assert!(!output.lock().unwrap().trim().is_empty());
         stop_owned(&runtime).expect("stop owned test model");
+        assert!(std::net::TcpStream::connect((Ipv4Addr::LOCALHOST, connection.port)).is_err());
     }
 }

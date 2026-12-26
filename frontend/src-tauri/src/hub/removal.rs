@@ -43,7 +43,7 @@ pub fn record(path: &Path) -> Result<()> {
 }
 
 fn owned(root: &Path, path: &Path) -> Result<Option<Receipt>> {
-    if !path.try_exists()? || path.with_extension("gguf.aria2").try_exists()? {
+    if !path.try_exists()? || path.with_added_extension("aria2").try_exists()? {
         return Ok(None);
     }
     let current = Receipt::read(path)?;
@@ -143,6 +143,19 @@ impl Removal {
                 || other_vision.iter().any(|v| same(v, file))
         };
         for weight in weights {
+            if crate::engine::Engine::Strata.accepts(path) && !same(&weight, path) {
+                let mut shared = referenced(&weight);
+                for entry in fs::read_dir(weight.parent().context("PLE 组件目录无效")?)? {
+                    let other = entry?.path();
+                    if crate::engine::Engine::Strata.accepts(&other) && !same(&other, path) {
+                        shared = true;
+                        break;
+                    }
+                }
+                if shared {
+                    continue;
+                }
+            }
             ensure!(
                 !referenced(&weight),
                 "该文件仍被其他模型或下载任务使用：{}",
@@ -186,6 +199,9 @@ impl Removal {
             );
         }
         let component = |model: &Path| -> Result<Option<PathBuf>> {
+            if crate::engine::Engine::Strata.accepts(model) {
+                return Ok(None);
+            }
             if lib.overrides_vision(model) {
                 return Ok(lib.projector(model));
             }
@@ -282,6 +298,42 @@ mod tests {
         assert!(preview.apply_in(root, &mut lib).is_err());
         assert!(model.exists() && mm.exists());
         assert!(Removal::build(root, &lib, &model, None, &[])?.hide_only());
+        Ok(())
+    }
+
+    #[test]
+    fn shared_ple_is_not_removed_with_the_first_strata_tier() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let plan = |tier: &str| Plan {
+            provider: Provider::ModelScope,
+            id: crate::engine::STRATA_REPO.into(),
+            revision: "a".repeat(40),
+            root: root.into(),
+            files: [
+                format!("Qwen4-35B-A3B-{tier}.strata"),
+                crate::engine::PLE_Q4.into(),
+            ]
+            .into_iter()
+            .map(|name| File {
+                name,
+                size: 4,
+                hash: "a".repeat(64),
+            })
+            .collect(),
+        };
+        let first = plan("Compact");
+        let second = plan("Balanced");
+        let ple = first.dir().join(crate::engine::PLE_Q4);
+        for path in [&first.model(), &second.model(), &ple] {
+            downloaded(root, path)?;
+        }
+        let mut library = Library {
+            installed: vec![first.clone(), second.clone()],
+            ..Default::default()
+        };
+        Removal::build(root, &library, &first.model(), None, &[])?.apply_in(root, &mut library)?;
+        assert!(!first.model().exists() && second.model().exists() && ple.exists());
         Ok(())
     }
 

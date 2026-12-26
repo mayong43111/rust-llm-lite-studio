@@ -170,7 +170,11 @@ pub(crate) fn probe(client: &Client, url: &str, size: u64) -> Result<f64> {
     );
     let mut sample = vec![0; sample_size as usize];
     response.read_exact(&mut sample)?;
-    ensure!(sample.starts_with(b"GGUF"), "无效的 GGUF 数据");
+    if url.to_ascii_lowercase().ends_with(".strata") {
+        ensure!(sample.starts_with(b"STRATA\0"), "无效的 Strata 数据");
+    } else {
+        ensure!(sample.starts_with(b"GGUF"), "无效的 GGUF 数据");
+    }
     Ok(sample_size as f64 / start.elapsed().as_secs_f64() / MIB as f64)
 }
 
@@ -419,13 +423,17 @@ pub fn install_plan(
     stop: &AtomicBool,
 ) -> Result<()> {
     plan.validate()?;
+    ensure!(
+        settings.engine.accepts(&plan.model()),
+        "下载计划与引擎不匹配"
+    );
     let dir = plan.dir();
     fs::create_dir_all(&dir)?;
     let mut remaining = 0u64;
     for file in &plan.files {
         let dest = dir.join(&file.name);
         ensure!(
-            !dest.with_extension("gguf.aria2").try_exists()?,
+            !dest.with_added_extension("aria2").try_exists()?,
             "存在未完成的外部下载：{}",
             dest.display()
         );

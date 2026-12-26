@@ -3,6 +3,7 @@
 mod backend;
 mod browser;
 mod catalog;
+mod engine;
 #[allow(dead_code)]
 mod hub;
 #[allow(dead_code)]

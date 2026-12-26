@@ -1,4 +1,14 @@
+import { isStrata } from './paths'
+
+export const engines = ['llama-server', 'Strata'] as const
+export type Engine = typeof engines[number]
+
+export function modelEngine(path: string): Engine {
+  return isStrata(path) ? 'Strata' : 'llama-server'
+}
+
 export type AppSettings = {
+  engine: Engine;
   temperature: string; topP: string; maxTokens: string; context: string; threads: string; layers: string;
   backend: 'CPU' | 'OpenCL' | 'Vulkan'; modelProxy: string; mirrors: string;
   proxyMode: '全部直连' | '仅元数据' | '全部使用代理' | '自动尝试';
@@ -8,6 +18,7 @@ export type AppSettings = {
 }
 
 export const defaultSettings: AppSettings = {
+  engine: 'llama-server',
   temperature: '0', topP: '0.95', maxTokens: '512', context: '4096', threads: '4', layers: '0',
   backend: 'CPU', modelProxy: '', mirrors: '', proxyMode: '全部直连', route: '自动选择',
   browserReadChars: '800',
@@ -15,6 +26,27 @@ export const defaultSettings: AppSettings = {
 }
 
 export const SETTINGS_KEY = 'lite-assistant.settings.v1'
+
+const profileKey = (engine: Engine) => `${SETTINGS_KEY}.${engine}`
+
+export function saveEngineProfile(settings: AppSettings) {
+  const { modelPath, modelDirectory, projectorPath, context, maxTokens } = settings
+  localStorage.setItem(profileKey(settings.engine), JSON.stringify({ modelPath, modelDirectory, projectorPath, context, maxTokens }))
+}
+
+export function switchEngine(settings: AppSettings, engine: Engine): AppSettings {
+  const saved = localStorage.getItem(profileKey(engine))
+  const next = { ...settings, engine }
+  const profile: unknown = saved ? JSON.parse(saved) : defaultSettings
+  if (!profile || typeof profile !== 'object') throw new Error('引擎配置格式无效')
+  for (const key of ['modelPath', 'modelDirectory', 'projectorPath', 'context', 'maxTokens'] as const) {
+    const value: unknown = Reflect.get(profile, key)
+    if (typeof value !== 'string') throw new Error('引擎配置格式无效')
+    next[key] = value
+  }
+  if (next.modelPath && modelEngine(next.modelPath) !== engine) throw new Error('引擎配置与模型不匹配')
+  return next
+}
 
 export function loadSettings(): AppSettings {
   const saved = localStorage.getItem(SETTINGS_KEY)
@@ -24,14 +56,19 @@ export function loadSettings(): AppSettings {
   const settings = { ...defaultSettings }
   for (const key of Object.keys(defaultSettings)) {
     const item: unknown = Reflect.get(value, key)
-    if (key === 'browserReadChars' && item === undefined) continue
+    if ((key === 'browserReadChars' || key === 'engine') && item === undefined) continue
     if (typeof item !== 'string') throw new Error('设置格式无效')
     Reflect.set(settings, key, item)
   }
-  if (!['CPU', 'OpenCL', 'Vulkan'].includes(settings.backend) ||
+  if (!engines.includes(settings.engine) ||
+      !['CPU', 'OpenCL', 'Vulkan'].includes(settings.backend) ||
       !['全部直连', '仅元数据', '全部使用代理', '自动尝试'].includes(settings.proxyMode) ||
       !['自动选择', '仅官方', '仅镜像', '仅自定义'].includes(settings.route)) {
     throw new Error('设置选项无效')
+  }
+  if (settings.modelPath && modelEngine(settings.modelPath) !== settings.engine) {
+    settings.modelPath = ''
+    settings.projectorPath = ''
   }
   const error = validateSettings(settings)
   if (error) throw new Error(error)
@@ -39,6 +76,7 @@ export function loadSettings(): AppSettings {
 }
 
 export function validateSettings(settings: AppSettings): string | null {
+  if (settings.engine === 'Strata' && !['4096', '8192'].includes(settings.context)) return 'Strata 需要选择 4096 或 8192 上下文预设。'
   const fields: [string, string, number, number, boolean][] = [
     ['温度', settings.temperature, 0, 2, false], ['Top P', settings.topP, 0.01, 1, false],
     ['回复上限', settings.maxTokens, 1, 65536, true], ['上下文', settings.context, 512, 1048576, true],
@@ -71,5 +109,5 @@ export function validateSettings(settings: AppSettings): string | null {
 }
 
 export function networkOptions(settings: AppSettings) {
-  return { modelProxy: settings.modelProxy, proxyMode: settings.proxyMode, route: settings.route, mirrors: settings.mirrors, modelDirectory: settings.modelDirectory }
+  return { engine: settings.engine, modelProxy: settings.modelProxy, proxyMode: settings.proxyMode, route: settings.route, mirrors: settings.mirrors, modelDirectory: settings.modelDirectory }
 }

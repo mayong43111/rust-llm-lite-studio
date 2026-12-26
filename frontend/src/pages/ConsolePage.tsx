@@ -1,8 +1,9 @@
 import { useEffect, useState } from 'react'
 import { Copy, Pause, Play, Search, TerminalSquare } from 'lucide-react'
 import { desktopAvailable, runtimeLog } from '../backend'
+import type { Engine } from '../settings'
 
-export function ConsolePage({ hidden, connected }: { hidden: boolean; connected: boolean }) {
+export function ConsolePage({ hidden, connected, engine }: { hidden: boolean; connected: boolean; engine: Engine }) {
   const [filter, setFilter] = useState('')
   const [log, setLog] = useState('')
   const [paused, setPaused] = useState(false)
@@ -11,13 +12,13 @@ export function ConsolePage({ hidden, connected }: { hidden: boolean; connected:
   useEffect(() => {
     if (hidden || paused || !desktopAvailable) return
     let active = true
-    const refresh = () => void runtimeLog().then((text) => {
+    const refresh = () => void runtimeLog(engine).then((text) => {
       if (active) { setLog(text); setError('') }
     }).catch((failure: unknown) => { if (active) { setLog(''); setError(String(failure)) } })
     refresh()
     const timer = window.setInterval(refresh, 500)
     return () => { active = false; window.clearInterval(timer) }
-  }, [hidden, paused])
+  }, [hidden, paused, engine])
   const copy = async () => {
     try { await navigator.clipboard.writeText(filtered); setError('') }
     catch (failure) { setError(`复制失败：${String(failure)}`) }
@@ -39,7 +40,7 @@ export function ConsolePage({ hidden, connected }: { hidden: boolean; connected:
           </div>
           {error && <div className="connection-error" role="alert">{error}</div>}
           <div className="terminal" role="log" aria-label="模型运行日志">
-            <div className="terminal-bar"><div><span /><span /><span /></div><span>llama-server</span><span>{connected ? '已连接' : '未连接'}</span></div>
+            <div className="terminal-bar"><div><span /><span /><span /></div><span>{engine}</span><span>{connected ? '已连接' : '未连接'}</span></div>
             {filtered ? <pre className="terminal-output">{filtered}</pre> : <div className="terminal-empty"><TerminalSquare size={23} /><strong>暂无运行日志</strong><span>仅显示由本应用启动的模型输出。</span></div>}
           </div>
           <div className="console-foot"><span>最近 64 KiB</span><span>日志可能包含本机路径，请注意保护隐私</span></div>
